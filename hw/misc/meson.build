@@ -83,6 +83,7 @@ system_ss.add(when: 'CONFIG_OMAP', if_true: files(
   'omap_sdrc.c',
   'omap_tap.c',
 ))
+system_ss.add(when: 'CONFIG_RP1', if_true: files('rp1.c'))
 system_ss.add(when: 'CONFIG_RASPI', if_true: files(
   'bcm2838_rng200.c',
   'bcm2838_thermal.c',

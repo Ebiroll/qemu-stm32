@@ -96,3 +96,8 @@ config GT64120
     select PCI
     select EMPTY_SLOT
     select I8259
+
+config BCM2712_PCIE
+    bool
+    select PCI_EXPRESS
+    select PCIE_PORT

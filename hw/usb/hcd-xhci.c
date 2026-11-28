@@ -832,8 +832,13 @@ static void xhci_er_reset(XHCIState *xhci, int v)
     le32_to_cpus(&seg.addr_high);
     le32_to_cpus(&seg.size);
     if (seg.size < 16 || seg.size > 4096) {
+        /*
+         * Not fatal: the ring is reset on both halves of the ERSTBA write,
+         * and the first half pairs the new dword with a stale other half.
+         */
         DPRINTF("xhci: invalid value for segment size: %d\n", seg.size);
-        xhci_die(xhci);
+        intr->er_start = 0;
+        intr->er_size = 0;
         return;
     }
     intr->er_start = xhci_addr64(seg.addr_low, seg.addr_high);
@@ -3099,6 +3104,8 @@ static void xhci_runtime_write(void *ptr, hwaddr reg,
         } else {
             intr->erstba_low = val & 0xffffffc0;
         }
+        /* Drivers that follow the spec write the high dword first */
+        xhci_er_reset(xhci, v);
         break;
     case 0x14: /* ERSTBA high */
         intr->erstba_high = val;
