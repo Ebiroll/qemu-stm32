@@ -189,6 +189,21 @@ static void bcm2838_realize(DeviceState *dev, Error **errp)
     sysbus_connect_irq(SYS_BUS_DEVICE(&ps_base->aux), 0,
                        qdev_get_gpio_in(gicdev, GIC_SPI_INTERRUPT_AUX_UART1));
 
+    /* Connect I2C to the GIC as well as the legacy controller. */
+    qdev_connect_gpio_out(DEVICE(&ps_base->orgated_i2c_irq_splitter), 1,
+                          qdev_get_gpio_in(gicdev, GIC_SPI_INTERRUPT_I2C));
+
+    /* Connect SPI to the GIC as well as the legacy controller. */
+    qdev_connect_gpio_out(DEVICE(&ps_base->spi_irq_splitter), 1,
+                          qdev_get_gpio_in(gicdev, GIC_SPI_INTERRUPT_SPI));
+
+    /* Connect each system timer to the GIC and legacy controller. */
+    for (int timer_n = 0; timer_n < BCM2835_SYSTIMER_COUNT; timer_n++) {
+        int timer_int_n = GIC_SPI_INTERRUPT_SYS_TIMER0 + timer_n;
+        qdev_connect_gpio_out(DEVICE(&ps_base->systmr_irq_splitter[timer_n]),
+                              1, qdev_get_gpio_in(gicdev, timer_int_n));
+    }
+
     /* Connect VC mailbox to the interrupt controller */
     sysbus_connect_irq(SYS_BUS_DEVICE(&ps_base->mboxes), 0,
                        qdev_get_gpio_in(gicdev, GIC_SPI_INTERRUPT_MBOX));
@@ -241,8 +256,6 @@ static void bcm2838_realize(DeviceState *dev, Error **errp)
         int_n = GIC_SPI_INTERRUPT_PCI_INT_A + n;
         sysbus_connect_irq(SYS_BUS_DEVICE(&ps->pcie_host), n,
                            qdev_get_gpio_in(gicdev, int_n));
-        bcm2838_pcie_host_set_irq_num(BCM2838_PCIE_HOST(&ps->pcie_host), n,
-                                      int_n);
     }
 
     /* Connect Gigabit Ethernet controller to the interrupt controller */

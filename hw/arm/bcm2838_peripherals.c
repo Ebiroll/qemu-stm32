@@ -11,9 +11,6 @@
 #include "qemu/module.h"
 #include "hw/arm/raspi_platform.h"
 #include "hw/arm/bcm2838_peripherals.h"
-extern int nb_nics;
-extern NICInfo nd_table[MAX_NICS];
-
 #define PCIE_RC_OFFSET          0x1500000
 #define PCIE_MMIO_OFFSET        0xc0000000
 #define PCIE_MMIO_ARM_OFFSET    0x600000000
@@ -48,8 +45,7 @@ static void bcm2838_peripherals_init(Object *obj)
     object_initialize_child(obj, "rng200", &s->rng200, TYPE_BCM2838_RNG200);
 
     /* Thermal */
-    // Already part of base
-    //object_initialize_child(obj, "thermal", &s->thermal, TYPE_BCM2838_THERMAL);
+    object_initialize_child(obj, "thermal", &s->thermal, TYPE_BCM2838_THERMAL);
 
     /* PCIe Host Bridge */
     object_initialize_child(obj, "pcie-host", &s->pcie_host,
@@ -57,12 +53,7 @@ static void bcm2838_peripherals_init(Object *obj)
 
     /* Gigabit Ethernet */
     object_initialize_child(obj, "genet", &s->genet, TYPE_BCM2838_GENET);
-    for (int i = 0; i < nb_nics; i++) {
-        if ((nd_table[i].used && nd_table[i].model) && !strcmp(nd_table[i].model, "bcmgenet")) {
-            qdev_set_nic_properties(DEVICE(&s->genet), &nd_table[i]);
-            break;
-        }
-    }
+    qemu_configure_nic_device(DEVICE(&s->genet), true, NULL);
 
     /* Extended Mass Media Controller 2 */
     object_initialize_child(obj, "emmc2", &s->emmc2, TYPE_SYSBUS_SDHCI);
@@ -122,7 +113,7 @@ static void bcm2838_peripherals_realize(DeviceState *dev, Error **errp)
     MemoryRegion *regs_mr;
     MemoryRegion *mmio_mr;
     MemoryRegion *rng200_mr;
-    //MemoryRegion *thermal_mr;
+    MemoryRegion *thermal_mr;
     qemu_irq rng_200_irq;
 
     int n;
@@ -150,11 +141,11 @@ static void bcm2838_peripherals_realize(DeviceState *dev, Error **errp)
 
 
     /* THERMAL */
-    //if (!sysbus_realize(SYS_BUS_DEVICE(&s->thermal), errp)) {
-    //    return;
-    //}
-    //thermal_mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->thermal), 0);
-    //memory_region_add_subregion( &s->peri_low_mr, 0x15D2000, thermal_mr);
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->thermal), errp)) {
+        return;
+    }
+    thermal_mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->thermal), 0);
+    memory_region_add_subregion(&s->peri_low_mr, 0x15D2000, thermal_mr);
 
     /* Extended Mass Media Controller 2 */
     object_property_set_uint(OBJECT(&s->emmc2), "sd-spec-version", 3,
