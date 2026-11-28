@@ -5,8 +5,10 @@
  * (compatible "brcm,bcm2712-pcie"): the root port's config space at the start
  * of the register block, the EXT_CFG index/data window for the devices behind
  * it, a link that is always up, and MDIO that completes at once. The outbound
- * and inbound windows are fixed to what bcm2712-rpi-5-b.dtb asks for, so the
- * window registers are only stored. Register values that Linux checks come from
+ * windows follow the window registers; they reset to what the Pi 5 firmware
+ * leaves behind (CPU 0x1f_0000_0000, 1 GiB, to PCI 0x8000_0000), which Linux
+ * reprograms and QNX relies on. The inbound windows are fixed to what
+ * bcm2712-rpi-5-b.dtb asks for. Register values that Linux checks come from
  * a running Pi 5 (PCIE_MISC_PCIE_STATUS 0x0003e0b0, PCIE_MISC_REVISION 0x500,
  * root port 14e4:2712 rev 0x21 with its PCIe capability at 0xac).
  *
@@ -33,7 +35,14 @@
 #define RC_DL_MDIO_WR_DATA          0x1104
 #define RC_DL_MDIO_RD_DATA          0x1108
 #define MDIO_DATA_DONE              0x80000000u
+#define MISC_WIN_LO(w)              (0x400c + 8 * (w))
+#define MISC_WIN_HI(w)              (0x4010 + 8 * (w))
+#define MISC_PCIE_CTRL              0x4064
+#define MISC_PCIE_CTRL_PERSTB       0x4
 #define MISC_PCIE_STATUS            0x4068
+#define MISC_WIN_BASE_LIMIT(w)      (0x4070 + 4 * (w))
+#define MISC_WIN_BASE_HI(w)         (0x4080 + 8 * (w))
+#define MISC_WIN_LIMIT_HI(w)        (0x4084 + 8 * (w))
 #define MISC_REVISION               0x406c
 #define EXT_CFG_DATA                0x8000
 #define EXT_CFG_DATA_END            0x9000
@@ -42,11 +51,13 @@
 #define PCIE_STATUS_LINK_UP_RC      0x0003e0b0u
 #define PCIE_HW_REVISION            0x0500u
 
-#define OUTBOUND_WIN0_PCI           0x0ULL
-#define OUTBOUND_WIN0_SIZE          0x100000000ULL
-#define OUTBOUND_WIN1_PCI           0x400000000ULL
-#define OUTBOUND_WIN1_SIZE          0x300000000ULL
 #define PCI_MMIO_SIZE               0x1000000000ULL
+
+/* Outbound window 0 as the firmware leaves it, read from a running Pi 5 */
+#define FW_WIN0_PCI                 0x80000000u
+#define FW_WIN0_BASE_LIMIT          0x3ff00000u
+#define FW_WIN0_BASE_HI             0x1fu
+#define FW_WIN0_LIMIT_HI            0x1fu
 #define SELF_WINDOW_SIZE            0x410000ULL
 
 static PCIDevice *bcm2712_pcie_root_port(BCM2712PCIeHostState *s)
@@ -60,6 +71,43 @@ static PCIDevice *bcm2712_pcie_cfg_target(BCM2712PCIeHostState *s)
     uint8_t devfn = extract32(s->cfg_index, 12, 8);
 
     return pci_find_device(PCI_HOST_BRIDGE(s)->bus, bus, devfn);
+}
+
+static bool bcm2712_pcie_is_window_reg(hwaddr addr)
+{
+    return (addr >= MISC_WIN_LO(0) && addr < MISC_WIN_LO(BCM2712_PCIE_OUT_WINS)) ||
+           (addr >= MISC_WIN_BASE_LIMIT(0) &&
+            addr < MISC_WIN_BASE_HI(BCM2712_PCIE_OUT_WINS));
+}
+
+/* Base and limit are in MiB: 12 bits in BASE_LIMIT, the bits above in BASE_HI/LIMIT_HI */
+static void bcm2712_pcie_update_windows(BCM2712PCIeHostState *s)
+{
+    memory_region_transaction_begin();
+    for (int w = 0; w < BCM2712_PCIE_OUT_WINS; w++) {
+        MemoryRegion *mr = &s->mmio_win[w];
+        uint32_t base_limit = s->reg[MISC_WIN_BASE_LIMIT(w) / 4];
+        uint64_t base_mb = ((uint64_t)(s->reg[MISC_WIN_BASE_HI(w) / 4] & 0xff) << 12) |
+                           extract32(base_limit, 4, 12);
+        uint64_t limit_mb = ((uint64_t)(s->reg[MISC_WIN_LIMIT_HI(w) / 4] & 0xff) << 12) |
+                            extract32(base_limit, 20, 12);
+        uint64_t pci = ((uint64_t)s->reg[MISC_WIN_HI(w) / 4] << 32) |
+                       s->reg[MISC_WIN_LO(w) / 4];
+        uint64_t cpu = base_mb << 20;
+        uint64_t size = (limit_mb - base_mb + 1) << 20;
+        bool valid = limit_mb > base_mb &&
+                     cpu >= BCM2712_PCIE_OUTBOUND_BASE &&
+                     cpu + size <= BCM2712_PCIE_OUTBOUND_BASE + BCM2712_PCIE_OUTBOUND_SIZE &&
+                     pci + size <= PCI_MMIO_SIZE;
+
+        memory_region_set_enabled(mr, valid);
+        if (valid) {
+            memory_region_set_alias_offset(mr, pci);
+            memory_region_set_size(mr, size);
+            memory_region_set_address(mr, cpu - BCM2712_PCIE_OUTBOUND_BASE);
+        }
+    }
+    memory_region_transaction_commit();
 }
 
 static uint64_t bcm2712_pcie_read(void *opaque, hwaddr addr, unsigned size)
@@ -119,6 +167,23 @@ static void bcm2712_pcie_write(void *opaque, hwaddr addr, uint64_t value,
         return;
     }
     s->reg[addr / 4] = deposit64(s->reg[addr / 4], (addr & 3) * 8, size * 8, value);
+    if (bcm2712_pcie_is_window_reg(addr)) {
+        bcm2712_pcie_update_windows(s);
+    }
+}
+
+static void bcm2712_pcie_reset(DeviceState *dev)
+{
+    BCM2712PCIeHostState *s = BCM2712_PCIE_HOST(dev);
+
+    memset(s->reg, 0, sizeof(s->reg));
+    s->cfg_index = 0;
+    s->reg[MISC_PCIE_CTRL / 4] = MISC_PCIE_CTRL_PERSTB;
+    s->reg[MISC_WIN_LO(0) / 4] = FW_WIN0_PCI;
+    s->reg[MISC_WIN_BASE_LIMIT(0) / 4] = FW_WIN0_BASE_LIMIT;
+    s->reg[MISC_WIN_BASE_HI(0) / 4] = FW_WIN0_BASE_HI;
+    s->reg[MISC_WIN_LIMIT_HI(0) / 4] = FW_WIN0_LIMIT_HI;
+    bcm2712_pcie_update_windows(s);
 }
 
 static const MemoryRegionOps bcm2712_pcie_ops = {
@@ -170,12 +235,15 @@ static void bcm2712_pcie_realize(DeviceState *dev, Error **errp)
 
     memory_region_init(&s->pci_mmio, OBJECT(s), "bcm2712-pcie-mmio", PCI_MMIO_SIZE);
     memory_region_init(&s->pci_io, OBJECT(s), "bcm2712-pcie-io", 64 * KiB);
-    memory_region_init_alias(&s->mmio_win[0], OBJECT(s), "bcm2712-pcie-win0",
-                             &s->pci_mmio, OUTBOUND_WIN0_PCI, OUTBOUND_WIN0_SIZE);
-    memory_region_init_alias(&s->mmio_win[1], OBJECT(s), "bcm2712-pcie-win1",
-                             &s->pci_mmio, OUTBOUND_WIN1_PCI, OUTBOUND_WIN1_SIZE);
-    sysbus_init_mmio(sbd, &s->mmio_win[0]);
-    sysbus_init_mmio(sbd, &s->mmio_win[1]);
+    memory_region_init(&s->outbound, OBJECT(s), "bcm2712-pcie-outbound",
+                       BCM2712_PCIE_OUTBOUND_SIZE);
+    for (int w = 0; w < BCM2712_PCIE_OUT_WINS; w++) {
+        memory_region_init_alias(&s->mmio_win[w], OBJECT(s), "bcm2712-pcie-win",
+                                 &s->pci_mmio, 0, 1 * MiB);
+        memory_region_set_enabled(&s->mmio_win[w], false);
+        memory_region_add_subregion(&s->outbound, 0, &s->mmio_win[w]);
+    }
+    sysbus_init_mmio(sbd, &s->outbound);
 
     /* What a bus master sees: RAM at +64G, its own BARs at 0, the MIP doorbell */
     memory_region_init(&s->dma_root, OBJECT(s), "bcm2712-pcie-dma", UINT64_MAX);
@@ -218,6 +286,7 @@ static void bcm2712_pcie_class_init(ObjectClass *klass, void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = bcm2712_pcie_realize;
+    dc->reset = bcm2712_pcie_reset;
     device_class_set_props(dc, bcm2712_pcie_properties);
     set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
     dc->user_creatable = false;

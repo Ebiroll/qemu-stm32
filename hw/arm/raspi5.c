@@ -40,6 +40,7 @@
 #include "hw/pci-host/bcm2712_pcie.h"
 #include "hw/misc/rp1.h"
 #include "sysemu/sysemu.h"
+#include "sysemu/reset.h"
 #include "sysemu/blockdev.h"
 #include "sysemu/block-backend.h"
 #include "exec/address-spaces.h"
@@ -65,8 +66,31 @@
 #define BCM2712_MIP_BASE        0x1000130000ULL
 #define BCM2712_MIP_SPI_BASE    128
 #define BCM2712_PCIE2_INTA_SPI  229
-#define BCM2712_PCIE2_WIN0      0x1f00000000ULL     /* PCI 0: RP1 */
-#define BCM2712_PCIE2_WIN1      0x1c00000000ULL     /* PCI 0x4_0000_0000 */
+#define BCM2712_PCIE2_RP1_CPU   0x1f00000000ULL     /* where Linux and the firmware put RP1 */
+/* Below the SoC devices, above the catch-all for unmodelled ones */
+#define BCM2712_PCIE2_OUTBOUND_PRIO (-500)
+
+/* RP1 as the firmware leaves it with pciex4_reset=0, read from a running Pi 5 */
+#define FW_RP_BUS_NUMBERS       0x00010100u         /* primary 0, secondary 1, subordinate 1 */
+#define FW_RP_MEM_BASE_LIMIT    0xbff08000u         /* 0x8000_0000 - 0xbfff_ffff */
+#define FW_RP_COMMAND           0x0146u
+#define FW_RP1_BAR0             0x80410000u
+#define FW_RP1_BAR1             0x80000000u
+#define FW_RP1_BAR2             0x80400000u
+#define FW_RP1_COMMAND          0x0546u
+#define FW_RP1_MSIX_CONTROL     0xb2
+#define FW_RP1_MSIX_ENABLE      0x8000u
+
+#define TYPE_RASPI5_MACHINE MACHINE_TYPE_NAME("raspi5")
+OBJECT_DECLARE_SIMPLE_TYPE(Raspi5MachineState, RASPI5_MACHINE)
+
+struct Raspi5MachineState {
+    MachineState parent_obj;
+
+    bool pciex4_reset;
+    PCIDevice *root_port;
+    PCIDevice *rp1;
+};
 
 #define RASPI5_VCRAM_SIZE       (64 * MiB)
 
@@ -102,8 +126,33 @@ static const MemoryRegionOps raspi5_rescal_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
-static void raspi5_create_pcie2(Object *machine, DeviceState *gic)
+static void raspi5_cfg_write(PCIDevice *dev, uint32_t addr, uint32_t value, int len)
 {
+    pci_host_config_write_common(dev, addr, pci_config_size(dev), value, len);
+}
+
+/*
+ * config.txt pciex4_reset=0: the firmware does not reset the PCIe link before
+ * starting the OS, and RP1 stays as the firmware set it up. QNX depends on this.
+ */
+static void raspi5_firmware_pcie(Raspi5MachineState *s)
+{
+    if (s->pciex4_reset) {
+        return;
+    }
+    raspi5_cfg_write(s->root_port, PCI_PRIMARY_BUS, FW_RP_BUS_NUMBERS, 4);
+    raspi5_cfg_write(s->root_port, PCI_MEMORY_BASE, FW_RP_MEM_BASE_LIMIT, 4);
+    raspi5_cfg_write(s->root_port, PCI_COMMAND, FW_RP_COMMAND, 2);
+    raspi5_cfg_write(s->rp1, PCI_BASE_ADDRESS_0, FW_RP1_BAR0, 4);
+    raspi5_cfg_write(s->rp1, PCI_BASE_ADDRESS_1, FW_RP1_BAR1, 4);
+    raspi5_cfg_write(s->rp1, PCI_BASE_ADDRESS_2, FW_RP1_BAR2, 4);
+    raspi5_cfg_write(s->rp1, PCI_COMMAND, FW_RP1_COMMAND, 2);
+    raspi5_cfg_write(s->rp1, FW_RP1_MSIX_CONTROL, FW_RP1_MSIX_ENABLE, 2);
+}
+
+static void raspi5_create_pcie2(Raspi5MachineState *s, DeviceState *gic)
+{
+    Object *machine = OBJECT(s);
     MemoryRegion *sysmem = get_system_memory();
     MemoryRegion *rescal = g_new(MemoryRegion, 1);
     DeviceState *mip, *host;
@@ -132,12 +181,12 @@ static void raspi5_create_pcie2(Object *machine, DeviceState *gic)
                              &error_abort);
     object_property_set_link(OBJECT(host), "mip-memory",
                              OBJECT(sysbus_mmio_get_region(sbd, 0)), &error_abort);
-    qdev_prop_set_uint64(host, "self-base", BCM2712_PCIE2_WIN0);
+    qdev_prop_set_uint64(host, "self-base", BCM2712_PCIE2_RP1_CPU);
     sbd = SYS_BUS_DEVICE(host);
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, BCM2712_PCIE2_BASE);
-    sysbus_mmio_map(sbd, 1, BCM2712_PCIE2_WIN0);
-    sysbus_mmio_map(sbd, 2, BCM2712_PCIE2_WIN1);
+    sysbus_mmio_map_overlap(sbd, 1, BCM2712_PCIE_OUTBOUND_BASE,
+                            BCM2712_PCIE2_OUTBOUND_PRIO);
     for (n = 0; n < PCI_NUM_PINS; n++) {
         sysbus_connect_irq(sbd, n, qdev_get_gpio_in(gic, BCM2712_PCIE2_INTA_SPI + n));
     }
@@ -146,6 +195,8 @@ static void raspi5_create_pcie2(Object *machine, DeviceState *gic)
     rp1 = pci_new(PCI_DEVFN(0, 0), TYPE_RP1);
     pci_realize_and_unref(rp1, pci_bridge_get_sec_bus(PCI_BRIDGE(root_port)),
                           &error_fatal);
+    s->root_port = root_port;
+    s->rp1 = rp1;
 }
 
 static uint32_t raspi5_board_rev(ram_addr_t ram_size)
@@ -297,7 +348,7 @@ static void raspi5_init(MachineState *machine)
                                &error_fatal);
     }
 
-    raspi5_create_pcie2(OBJECT(machine), gic);
+    raspi5_create_pcie2(RASPI5_MACHINE(machine), gic);
 
     /* Raw images are loaded at 0x80000, DTB address in x0, entry at EL2 */
     raspi5_binfo.ram_size = machine->ram_size;
@@ -306,10 +357,34 @@ static void raspi5_init(MachineState *machine)
     arm_load_kernel(ARM_CPU(first_cpu), machine, &raspi5_binfo);
 }
 
-static void raspi5_machine_init(MachineClass *mc)
+static void raspi5_reset(MachineState *machine, ShutdownCause reason)
 {
+    qemu_devices_reset(reason);
+    raspi5_firmware_pcie(RASPI5_MACHINE(machine));
+}
+
+static bool raspi5_get_pciex4_reset(Object *obj, Error **errp)
+{
+    return RASPI5_MACHINE(obj)->pciex4_reset;
+}
+
+static void raspi5_set_pciex4_reset(Object *obj, bool value, Error **errp)
+{
+    RASPI5_MACHINE(obj)->pciex4_reset = value;
+}
+
+static void raspi5_instance_init(Object *obj)
+{
+    RASPI5_MACHINE(obj)->pciex4_reset = true;
+}
+
+static void raspi5_class_init(ObjectClass *oc, void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
     mc->desc = "Raspberry Pi 5 (minimal BCM2712: UART10, GIC, mailbox, SD, PCIe2 + RP1)";
     mc->init = raspi5_init;
+    mc->reset = raspi5_reset;
     mc->block_default_type = IF_SD;
     mc->no_parallel = 1;
     mc->no_floppy = 1;
@@ -320,6 +395,25 @@ static void raspi5_machine_init(MachineClass *mc)
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a76");
     mc->default_ram_size = 2 * GiB;
     mc->default_ram_id = "ram";
+
+    object_class_property_add_bool(oc, "pciex4-reset", raspi5_get_pciex4_reset,
+                                   raspi5_set_pciex4_reset);
+    object_class_property_set_description(oc, "pciex4-reset",
+        "Like config.txt pciex4_reset: off leaves RP1 enumerated as the "
+        "firmware sets it up (needed by QNX). Default on");
 }
 
-DEFINE_MACHINE("raspi5", raspi5_machine_init)
+static const TypeInfo raspi5_machine_info = {
+    .name = TYPE_RASPI5_MACHINE,
+    .parent = TYPE_MACHINE,
+    .instance_size = sizeof(Raspi5MachineState),
+    .instance_init = raspi5_instance_init,
+    .class_init = raspi5_class_init,
+};
+
+static void raspi5_machine_register_types(void)
+{
+    type_register_static(&raspi5_machine_info);
+}
+
+type_init(raspi5_machine_register_types)

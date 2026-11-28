@@ -20,6 +20,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712PCIeHostState, BCM2712_PCIE_HOST)
 OBJECT_DECLARE_SIMPLE_TYPE(BCM2712MipState, BCM2712_MIP)
 
 #define BCM2712_PCIE_REGS_SIZE      0x10000
+#define BCM2712_PCIE_OUT_WINS       4
+/* CPU range the outbound windows can be placed in */
+#define BCM2712_PCIE_OUTBOUND_BASE  0x1000000000ULL
+#define BCM2712_PCIE_OUTBOUND_SIZE  0x1000000000ULL
 #define BCM2712_MIP_NUM_MSIS        64
 
 /* PCIe-side addresses, from the inbound windows in bcm2712-rpi-5-b.dtb */
@@ -33,7 +37,8 @@ struct BCM2712PCIeHostState {
     MemoryRegion regs;
     MemoryRegion pci_mmio;
     MemoryRegion pci_io;
-    MemoryRegion mmio_win[2];   /* CPU-side outbound windows */
+    MemoryRegion outbound;
+    MemoryRegion mmio_win[BCM2712_PCIE_OUT_WINS];
     MemoryRegion dma_root;
     MemoryRegion dma_ram;
     MemoryRegion dma_self;

@@ -60,6 +60,18 @@ qcow2 overlay on top of it:
       -drive file=sd.qcow2,if=sd,format=qcow2 \
       -nic user -device usb-kbd,bus=usb-bus.0 -nographic
 
+QNX Neutrino 7.1 images that rely on the firmware having set up RP1
+(``pciex4_reset=0`` in ``config.txt``) need the same from QEMU:
+
+.. code-block:: bash
+
+  $ qemu-system-aarch64 -M raspi5,pciex4-reset=off -m 4G \
+      -kernel ifs-rpi5.bin -dtb bcm2712-rpi-5-b.dtb -nographic
+
+With ``pciex4-reset=off`` the machine leaves the PCIe outbound window, the
+root port and RP1's BARs (PCI ``0x8000_0000``) and MSI-X as the Pi 5 firmware
+does; Linux reprograms all of it, so it boots either way.
+
 Implemented:
 
 * 4 Cortex-A76 cores (PSCI via SMC), GIC-400, the debug UART (``ttyAMA10``),
