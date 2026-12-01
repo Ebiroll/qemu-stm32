@@ -213,8 +213,10 @@ static void fb_update_display(void *opaque)
     s->invalidate = false;
 }
 
-void bcm2835_fb_validate_config(BCM2835FBConfig *config)
+void bcm2835_fb_validate_config(BCM2835FBState *s, BCM2835FBConfig *config)
 {
+    uint32_t pitch;
+
     /*
      * Validate the config, and clip any bogus values into range,
      * as the hardware does. Note that fb_update_display() relies on
@@ -241,6 +243,20 @@ void bcm2835_fb_validate_config(BCM2835FBConfig *config)
     }
     if (config->yres_virtual == 0) {
         config->yres_virtual = config->yres;
+    }
+
+    /*
+     * The framebuffer lies in the VideoCore memory, and the guest writes
+     * all of it: keep no more lines than fit there, so that it does not
+     * reach into memory the guest has for itself. A line too long to fit
+     * on its own, at a depth no hardware has, is still kept.
+     */
+    pitch = bcm2835_fb_get_pitch(config);
+    if (pitch) {
+        uint32_t lines = MAX((s->vcram_size - BCM2835_FB_OFFSET) / pitch, 1);
+
+        config->yres = MIN(config->yres, lines);
+        config->yres_virtual = MIN(config->yres_virtual, lines);
     }
 
     if (fb_use_offsets(config)) {
@@ -285,7 +301,7 @@ static void bcm2835_fb_mbox_push(BCM2835FBState *s, uint32_t value)
     newconf.pixo = s->config.pixo;
     newconf.alpha = s->config.alpha;
 
-    bcm2835_fb_validate_config(&newconf);
+    bcm2835_fb_validate_config(s, &newconf);
 
     pitch = bcm2835_fb_get_pitch(&newconf);
     size = bcm2835_fb_get_size(&newconf);
@@ -385,6 +401,14 @@ static void bcm2835_fb_init(Object *obj)
 
     memory_region_init_io(&s->iomem, obj, &bcm2835_fb_ops, s, TYPE_BCM2835_FB,
                           0x10);
+
+    /*
+     * Like bcm2835_property's, a request raises the mailbox's interrupt
+     * line, on which bcm2835_mbox reads the response from iomem while the
+     * write is still in progress: mark iomem as re-entrancy safe.
+     */
+    s->iomem.disable_reentrancy_guard = true;
+
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(s), &s->mbox_irq);
 }
@@ -410,6 +434,11 @@ static void bcm2835_fb_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "%s: required vcram-base property not set", __func__);
         return;
     }
+    if (s->vcram_size <= BCM2835_FB_OFFSET) {
+        error_setg(errp, "%s: vcram-size must exceed 0x%x", __func__,
+                   BCM2835_FB_OFFSET);
+        return;
+    }
 
     obj = object_property_get_link(OBJECT(dev), "dma-mr", &error_abort);
 
@@ -419,6 +448,7 @@ static void bcm2835_fb_realize(DeviceState *dev, Error **errp)
     s->initial_config.xoffset = 0;
     s->initial_config.yoffset = 0;
     s->initial_config.base = s->vcram_base + BCM2835_FB_OFFSET;
+    bcm2835_fb_validate_config(s, &s->initial_config);
 
     s->dma_mr = MEMORY_REGION(obj);
     address_space_init(&s->dma_as, s->dma_mr, TYPE_BCM2835_FB "-memory");

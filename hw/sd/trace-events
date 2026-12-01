@@ -77,3 +77,9 @@ pl181_data_engine_idle(void) "data engine idle"
 # aspeed_sdhci.c
 aspeed_sdhci_read(uint64_t addr, uint32_t size, uint64_t data) "@0x%" PRIx64 " size %u: 0x%" PRIx64
 aspeed_sdhci_write(uint64_t addr, uint32_t size, uint64_t data) "@0x%" PRIx64 " size %u: 0x%" PRIx64
+
+# bcm2712_sdhci.c
+bcm2712_sdhci_cfg_read(const char *id, uint64_t offset, uint32_t value) "%s: offset 0x%03" PRIx64 " value 0x%08" PRIx32
+bcm2712_sdhci_cfg_write(const char *id, uint64_t offset, uint64_t value) "%s: offset 0x%03" PRIx64 " value 0x%08" PRIx64
+
+sdcard_erase_blocks(uint64_t addr, uint64_t len) "addr 0x%" PRIx64 " size 0x%" PRIx64

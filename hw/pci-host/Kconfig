@@ -101,3 +101,10 @@ config BCM2712_PCIE
     bool
     select PCI_EXPRESS
     select PCIE_PORT
+
+config PCI_EXPRESS_BRCMSTB
+    bool
+    select PCI_EXPRESS
+    select PCIE_PORT
+    select BRCMSTB_L2_INTC
+    select MSI_NONBROKEN

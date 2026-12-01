@@ -889,6 +889,14 @@ QDict *qtest_qmp_eventwait_ref(QTestState *s, const char *event)
     }
 }
 
+void qtest_system_reset(QTestState *s)
+{
+    QDict *resp = qtest_qmp(s, "{'execute': 'system_reset'}");
+
+    qobject_unref(resp);
+    qtest_qmp_eventwait(s, "RESET");
+}
+
 void qtest_qmp_eventwait(QTestState *s, const char *event)
 {
     QDict *response;

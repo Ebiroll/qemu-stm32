@@ -301,6 +301,15 @@ void qtest_qmp_set_event_callback(QTestState *s,
 void qtest_qmp_eventwait(QTestState *s, const char *event);
 
 /**
+ * qtest_system_reset:
+ * @s: #QTestState instance to operate on.
+ *
+ * Send a "system_reset" command to the QEMU under test, and wait for
+ * the reset to complete before returning.
+ */
+void qtest_system_reset(QTestState *s);
+
+/**
  * qtest_qmp_eventwait_ref:
  * @s: #QTestState instance to operate on.
  * @event: event to wait for.

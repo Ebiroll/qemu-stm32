@@ -351,3 +351,27 @@ bcm2838_rng200_update_fifo(uint32_t len, uint32_t fifo_len)    "len %u, fifo_len
 bcm2838_rng200_fifo_full(void) "RNumG FIFO full"
 bcm2838_rng200_write(uint64_t addr, uint64_t value, unsigned size) "addr: 0x%"PRIx64" value: 0x%016" PRIx64 " size: %u"
 bcm2838_rng200_read(uint64_t addr, unsigned size, uint64_t value) "addr: 0x%"PRIx64" size: %u value: 0x%016" PRIx64
+
+# bcm2711_rng200.c
+bcm2711_rng200_read(uint64_t offset, uint32_t value) "offset 0x%02" PRIx64 " value 0x%08" PRIx32
+bcm2711_rng200_write(uint64_t offset, uint64_t value) "offset 0x%02" PRIx64 " value 0x%08" PRIx64
+
+# bcm2711_avs_monitor.c
+bcm2711_avs_monitor_read(uint64_t offset, uint32_t value) "offset 0x%03" PRIx64 " value 0x%08" PRIx32
+bcm2711_avs_monitor_temperature(int32_t temperature) "%" PRId32 " millidegrees Celsius"
+
+# bcm2712_property.c
+bcm2712_property_clock(uint32_t id, uint32_t rate, int on) "clock %" PRIu32 ": %" PRIu32 " Hz, on %d"
+bcm2712_property_domain(uint32_t domain, int on) "power domain %" PRIu32 ": on %d"
+bcm2712_property_device(uint32_t device, int on) "power device %" PRIu32 ": on %d"
+bcm2712_property_reboot_flags(uint32_t flags) "reboot flags 0x%" PRIx32
+bcm2712_property_rtc(uint32_t reg, uint32_t value) "real-time clock register %" PRIu32 " set to %" PRIu32
+bcm2712_property_rtc_alarm(uint32_t time) "real-time clock alarm at %" PRIu32
+bcm2712_property_gencmd(const char *cmd, int err) "vcgencmd %s: error %d"
+
+# brcmstb_reset.c
+brcmstb_reset_read(uint64_t offset, uint32_t value) "[0x%02" PRIx64 "] -> 0x%08" PRIx32
+brcmstb_reset_write(uint64_t offset, uint64_t value) "[0x%02" PRIx64 "] <- 0x%08" PRIx64
+brcmstb_rescal_read(uint64_t offset, uint32_t value) "[0x%02" PRIx64 "] -> 0x%08" PRIx32
+brcmstb_rescal_write(uint64_t offset, uint64_t value) "[0x%02" PRIx64 "] <- 0x%08" PRIx64
+

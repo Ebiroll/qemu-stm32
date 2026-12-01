@@ -310,3 +310,15 @@ loongarch_msi_set_irq(int irq_num) "set msi irq %d"
 loongarch_extioi_setirq(int irq, int level) "set extirq irq %d level %d"
 loongarch_extioi_readw(uint64_t addr, uint64_t val) "addr: 0x%"PRIx64 "val: 0x%" PRIx64
 loongarch_extioi_writew(uint64_t addr, uint64_t val) "addr: 0x%"PRIx64 "val: 0x%" PRIx64
+
+# brcmstb_l2_intc.c
+brcmstb_l2_intc_set_irq(const char *id, int line, int level) "%s: input %d level %d"
+brcmstb_l2_intc_update(const char *id, uint32_t pending) "%s: pending 0x%08" PRIx32
+brcmstb_l2_intc_read(const char *id, uint64_t offset, uint32_t value) "%s: offset 0x%02" PRIx64 " value 0x%08" PRIx32
+brcmstb_l2_intc_write(const char *id, uint64_t offset, uint64_t value) "%s: offset 0x%02" PRIx64 " value 0x%08" PRIx64
+
+# bcm2712_mip.c
+bcm2712_mip_raise(uint32_t vector) "vector %u"
+bcm2712_mip_read(uint64_t offset, uint32_t value) "offset 0x%02" PRIx64 " value 0x%08" PRIx32
+bcm2712_mip_write(uint64_t offset, uint64_t value) "offset 0x%02" PRIx64 " value 0x%08" PRIx64
+

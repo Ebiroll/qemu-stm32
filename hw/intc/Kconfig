@@ -104,3 +104,9 @@ config LOONGARCH_PCH_MSI
 
 config LOONGARCH_EXTIOI
     bool
+
+config BRCMSTB_L2_INTC
+    bool
+
+config BCM2712_MIP
+    bool

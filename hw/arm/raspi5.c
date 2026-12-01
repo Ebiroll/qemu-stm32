@@ -26,6 +26,8 @@
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
 #include "hw/char/pl011.h"
+#include "hw/char/serial.h"
+#include "hw/char/bcm4345_bt.h"
 #include "hw/intc/arm_gic.h"
 #include "hw/misc/unimp.h"
 #include "hw/misc/bcm2835_mbox.h"
@@ -59,6 +61,9 @@
 #define BCM2712_MBOX_SPI        33
 #define BCM2712_UART10_BASE     0x107d001000ULL
 #define BCM2712_UART10_SPI      121
+#define BCM2712_UARTA_BASE      0x107d50c000ULL     /* to the Bluetooth radio */
+#define BCM2712_UARTA_SPI       276
+#define BCM2712_UARTA_CLK_HZ    96000000
 #define BCM2712_GICD_BASE       0x107fff9000ULL
 #define BCM2712_GICC_BASE       0x107fffa000ULL
 #define BCM2712_RESCAL_BASE     0x1000119500ULL
@@ -289,6 +294,22 @@ static void raspi5_init(MachineState *machine)
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, BCM2712_UART10_BASE);
     sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, BCM2712_UART10_SPI));
+
+    /*
+     * UARTA, a 16550 with 32-bit registers, and on it the radio's Bluetooth
+     * controller. BT_ON is a GPIO this machine does not have, so the
+     * controller is powered from the start.
+     */
+    dev = qdev_new(TYPE_SERIAL_MM);
+    qdev_prop_set_uint8(dev, "regshift", 2);
+    qdev_prop_set_uint32(dev, "baudbase", BCM2712_UARTA_CLK_HZ / 16);
+    qdev_prop_set_uint8(dev, "endianness", DEVICE_LITTLE_ENDIAN);
+    qdev_prop_set_uint32(dev, "fifo-size", 32);
+    qdev_prop_set_chr(dev, "chardev", bcm4345_bt_new(true));
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, BCM2712_UARTA_BASE);
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, BCM2712_UARTA_SPI));
 
     /* VideoCore mailbox with the property channel */
     memory_region_init(mbox_mr, OBJECT(machine), "bcm2712-mbox",

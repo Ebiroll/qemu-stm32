@@ -123,3 +123,12 @@ xen_console_unrealize(unsigned int idx) "idx %u"
 xen_console_realize(unsigned int idx, const char *chrdev) "idx %u chrdev %s"
 xen_console_device_create(unsigned int idx) "idx %u"
 xen_console_device_destroy(unsigned int idx) "idx %u"
+
+# bcm4345_bt.c
+bcm4345_bt_power(int on) "BT_REG_ON %d"
+bcm4345_bt_command(unsigned opcode, unsigned len) "opcode 0x%04x, %u parameter bytes"
+bcm4345_bt_event(unsigned event, unsigned len) "event 0x%02x, %u parameter bytes"
+bcm4345_bt_data(unsigned type, unsigned len) "H4 type %u, %u bytes, no connection to take it"
+bcm4345_bt_baud(unsigned baud) "controller now at %u baud"
+bcm4345_bt_launch(unsigned bytes) "firmware of %u bytes launched"
+bcm4345_bt_unpowered(int len) "%d bytes sent to a controller held in reset"

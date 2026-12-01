@@ -31,3 +31,15 @@ sifive_gpio_update_output_irq(int64_t line, int64_t value) "line %" PRIi64 " val
 # aspeed_gpio.c
 aspeed_gpio_read(uint64_t offset, uint64_t value) "offset: 0x%" PRIx64 " value 0x%" PRIx64
 aspeed_gpio_write(uint64_t offset, uint64_t value) "offset: 0x%" PRIx64 " value 0x%" PRIx64
+
+
+# brcmstb_gpio.c
+brcmstb_gpio_read(const char *id, uint64_t offset, uint32_t value) "%s: offset 0x%02" PRIx64 " value 0x%08" PRIx32
+brcmstb_gpio_write(const char *id, uint64_t offset, uint64_t value) "%s: offset 0x%02" PRIx64 " value 0x%08" PRIx64
+brcmstb_gpio_set_input(const char *id, int line, int level) "%s: input %d level %d"
+brcmstb_gpio_output(const char *id, int line, int level) "%s: line %d level %d"
+brcmstb_gpio_irq(const char *id, int level) "%s: interrupt %d"
+
+# brcmstb_pinctrl.c
+brcmstb_pinctrl_read(const char *id, uint64_t offset, uint32_t value) "%s: offset 0x%02" PRIx64 " value 0x%08" PRIx32
+brcmstb_pinctrl_write(const char *id, uint64_t offset, uint64_t value) "%s: offset 0x%02" PRIx64 " value 0x%08" PRIx64

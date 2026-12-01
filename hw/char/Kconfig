@@ -12,6 +12,9 @@ config PARALLEL
 config PL011
     bool
 
+config BCM4345_BT
+    bool
+
 config SERIAL
     bool
 

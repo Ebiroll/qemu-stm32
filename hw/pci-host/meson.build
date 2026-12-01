@@ -43,3 +43,4 @@ specific_ss.add(when: 'CONFIG_PCI_POWERNV', if_true: files(
   'pnv_phb4_pec.c',
   'pnv_phb.c',
 ))
+system_ss.add(when: 'CONFIG_PCI_EXPRESS_BRCMSTB', if_true: files('brcmstb_pcie.c'))

@@ -67,6 +67,7 @@ struct SerialState {
     uint64_t last_xmit_ts;
     Fifo8 recv_fifo;
     Fifo8 xmit_fifo;
+    uint32_t fifo_size;             /* the bytes each fifo holds */
     /* Interrupt trigger level for recv_fifo */
     uint8_t recv_fifo_itl;
 

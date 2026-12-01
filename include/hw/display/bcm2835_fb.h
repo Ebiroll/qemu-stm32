@@ -82,10 +82,12 @@ static inline uint32_t bcm2835_fb_get_size(BCM2835FBConfig *config)
 
 /**
  * bcm2835_fb_validate_config: check provided config
+ * @s: the framebuffer the configuration is for
+ * @config: the configuration to check
  *
  * Validates the configuration information provided by the guest and
  * adjusts it if necessary.
  */
-void bcm2835_fb_validate_config(BCM2835FBConfig *config);
+void bcm2835_fb_validate_config(BCM2835FBState *s, BCM2835FBConfig *config);
 
 #endif

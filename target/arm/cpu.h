@@ -952,6 +952,11 @@ struct ArchCPU {
 
     /* Uniprocessor system with MP extensions */
     bool mp_is_up;
+    /*
+     * MPIDR.MT: the lowest affinity level numbers the threads of a core,
+     * so the core number is in Aff1
+     */
+    bool mp_is_mt;
 
     /* True if we tried kvm_arm_host_cpu_features() during CPU instance_init
      * and the probe failed (so we need to report the error in realize)

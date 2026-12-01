@@ -80,6 +80,8 @@ enum rpi_firmware_property_tag {
     RPI_FWREQ_SET_REBOOT_FLAGS =                       0x00038064,
     RPI_FWREQ_NOTIFY_DISPLAY_DONE =                    0x00030066,
     RPI_FWREQ_SET_PRIVATE_KEY =                        0x00038081,
+    RPI_FWREQ_GET_RTC_REG =                            0x00030087,
+    RPI_FWREQ_SET_RTC_REG =                            0x00038087,
 
     /* Dispmanx TAGS */
     RPI_FWREQ_FRAMEBUFFER_ALLOCATE =                   0x00040001,
@@ -140,6 +142,13 @@ enum rpi_firmware_property_tag {
     RPI_FWREQ_SET_DISPLAY_POWER =                      0x00048019,
     RPI_FWREQ_GET_COMMAND_LINE =                       0x00050001,
     RPI_FWREQ_GET_DMA_CHANNELS =                       0x00060001,
+};
+
+/* The buffer's response code, in its second word */
+enum rpi_firmware_property_status {
+    RPI_FIRMWARE_STATUS_REQUEST = 0,
+    RPI_FIRMWARE_STATUS_SUCCESS = 0x80000000,
+    RPI_FIRMWARE_STATUS_ERROR =   0x80000001,   /* error parsing the request */
 };
 
 enum rpi_firmware_clk_id {

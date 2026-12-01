@@ -113,3 +113,6 @@ system_ss.add(when: 'CONFIG_VEXPRESS', if_true: files('vexpress.c'))
 system_ss.add(when: 'CONFIG_Z2', if_true: files('z2.c'))
 
 hw_arch += {'arm': arm_ss}
+
+arm_ss.add(when: 'CONFIG_BCM2712', if_true: files('bcm2712.c'))
+arm_ss.add(when: 'CONFIG_RASPI5B', if_true: files('raspi5b.c'))

@@ -2697,12 +2697,15 @@ static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
             }
         } else {
             /*
-             * Next transition is when (count - offset) == cval, i.e.
-             * when count == (cval + offset).
+             * Next transition is when (count - offset) == cval, which is
+             * cval - (count - offset) ticks from now: (count - offset)
+             * is below cval, but may itself have wrapped when offset >
+             * count, so count == (cval + offset) only modulo 2^64.
              * If that would overflow, then again we set up the next interrupt
              * for "as far in the future as possible" for the code below.
              */
-            if (uadd64_overflow(gt->cval, offset, &nexttick)) {
+            if (uadd64_overflow(count, gt->cval - (count - offset),
+                                &nexttick)) {
                 nexttick = UINT64_MAX;
             }
         }
@@ -4514,6 +4517,35 @@ static uint64_t midr_read(CPUARMState *env, const ARMCPRegInfo *ri)
     return raw_read(env, ri);
 }
 
+/*
+ * RMR_ELx, and the AArch32 RMR, exist at the highest implemented EL only.
+ * AA64 is the Execution state the PE resets into, and QEMU always resets
+ * an AArch64 CPU into AArch64. RR requests a Warm reset, which QEMU does
+ * not tell from a Cold one: the CPU is reset once the write has ended the
+ * TB. The registers hold no state, but they used to be migrated as
+ * constants, so they keep a raw form in which writes are ignored.
+ */
+#define RMR_AA64    (1 << 0)
+#define RMR_RR      (1 << 1)
+
+static uint64_t rmr_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    return arm_feature(env, ARM_FEATURE_AARCH64) ? RMR_AA64 : 0;
+}
+
+static void rmr_reset_cpu(CPUState *cs, run_on_cpu_data data)
+{
+    cpu_reset(cs);
+}
+
+static void rmr_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                      uint64_t value)
+{
+    if (value & RMR_RR) {
+        async_run_on_cpu(env_cpu(env), rmr_reset_cpu, RUN_ON_CPU_NULL);
+    }
+}
+
 static uint64_t mpidr_read_val(CPUARMState *env)
 {
     ARMCPU *cpu = env_archcpu(env);
@@ -4528,6 +4560,9 @@ static uint64_t mpidr_read_val(CPUARMState *env)
          */
         if (cpu->mp_is_up) {
             mpidr |= (1u << 30);
+        }
+        if (cpu->mp_is_mt) {
+            mpidr |= (1u << 24);
         }
     }
     return mpidr;
@@ -8990,8 +9025,8 @@ void register_cp_regs_for_features(ARMCPU *cpu)
                   .fieldoffset = offsetof(CPUARMState, cp15.rvbar) },
                 { .name = "RMR_EL1", .state = ARM_CP_STATE_BOTH,
                   .opc0 = 3, .opc1 = 0, .crn = 12, .crm = 0, .opc2 = 2,
-                  .access = PL1_RW, .type = ARM_CP_CONST,
-                  .resetvalue = arm_feature(env, ARM_FEATURE_AARCH64) }
+                  .access = PL1_RW, .readfn = rmr_read,
+                  .writefn = rmr_write, .raw_writefn = arm_cp_write_ignore }
             };
             define_arm_cp_regs(cpu, el1_reset_regs);
         }
@@ -9098,7 +9133,8 @@ void register_cp_regs_for_features(ARMCPU *cpu)
                   .fieldoffset = offsetof(CPUARMState, cp15.rvbar) },
                 { .name = "RMR_EL2", .state = ARM_CP_STATE_AA64,
                   .opc0 = 3, .opc1 = 4, .crn = 12, .crm = 0, .opc2 = 2,
-                  .access = PL2_RW, .type = ARM_CP_CONST, .resetvalue = 1 },
+                  .access = PL2_RW, .readfn = rmr_read,
+                  .writefn = rmr_write, .raw_writefn = arm_cp_write_ignore },
             };
             define_arm_cp_regs(cpu, el2_reset_regs);
         }
@@ -9114,11 +9150,12 @@ void register_cp_regs_for_features(ARMCPU *cpu)
               .fieldoffset = offsetof(CPUARMState, cp15.rvbar), },
             { .name = "RMR_EL3", .state = ARM_CP_STATE_AA64,
               .opc0 = 3, .opc1 = 6, .crn = 12, .crm = 0, .opc2 = 2,
-              .access = PL3_RW, .type = ARM_CP_CONST, .resetvalue = 1 },
+              .access = PL3_RW, .readfn = rmr_read,
+              .writefn = rmr_write, .raw_writefn = arm_cp_write_ignore },
             { .name = "RMR", .state = ARM_CP_STATE_AA32,
               .cp = 15, .opc1 = 0, .crn = 12, .crm = 0, .opc2 = 2,
-              .access = PL3_RW, .type = ARM_CP_CONST,
-              .resetvalue = arm_feature(env, ARM_FEATURE_AARCH64) },
+              .access = PL3_RW, .readfn = rmr_read,
+              .writefn = rmr_write, .raw_writefn = arm_cp_write_ignore },
             { .name = "SCTLR_EL3", .state = ARM_CP_STATE_AA64,
               .opc0 = 3, .opc1 = 6, .crn = 1, .crm = 0, .opc2 = 0,
               .access = PL3_RW,

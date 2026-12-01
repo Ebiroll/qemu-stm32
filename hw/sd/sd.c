@@ -441,7 +441,8 @@ static void sd_set_scr(SDState *sd)
     } else {
         sd->scr[0] |= 2;        /* Spec Version 2.00 or Version 3.0X */
     }
-    sd->scr[1] = (2 << 4)       /* SDSC Card (Security Version 1.01) */
+    sd->scr[1] = (1 << 7)       /* DATA_STAT_AFTER_ERASE: erased data is 0xff */
+                 | (2 << 4)     /* SDSC Card (Security Version 1.01) */
                  | 0b0101;      /* 1-bit or 4-bit width bus modes */
     sd->scr[2] = 0x00;          /* Extended Security is not supported. */
     if (sd->spec_version >= SD_PHY_SPECv3_01_VERS) {
@@ -1084,13 +1085,36 @@ static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
     }
 }
 
+/*
+ * Erased blocks read as 0xff, as the card tells the host in the SCR's
+ * DATA_STAT_AFTER_ERASE. A range is written in pieces of up to 1 MiB.
+ */
+static void sd_blk_erase(SDState *sd, uint64_t addr, uint64_t len)
+{
+    size_t chunk = MIN(len, 1 * MiB);
+    g_autofree uint8_t *ones = g_malloc(chunk);
+
+    trace_sdcard_erase_blocks(addr, len);
+    memset(ones, 0xff, chunk);
+    while (len) {
+        size_t n = MIN(len, chunk);
+
+        if (!sd->blk || blk_pwrite(sd->blk, addr, n, ones, 0) < 0) {
+            error_report("sd_blk_erase: erase error on host side");
+            return;
+        }
+        addr += n;
+        len -= n;
+    }
+}
+
 static void sd_erase(SDState *sd)
 {
     uint64_t erase_start = sd->erase_start;
     uint64_t erase_end = sd->erase_end;
     bool sdsc = true;
     uint64_t wpnum;
-    uint64_t erase_addr;
+    uint64_t erase_addr, next_addr;
     int erase_len = 1 << HWBLOCK_SHIFT;
 
     trace_sdcard_erase(sd->erase_start, sd->erase_end);
@@ -1116,23 +1140,39 @@ static void sd_erase(SDState *sd)
         return;
     }
 
+    /* "An invalid selection of write-blocks for erase occurred" */
+    if (erase_start > erase_end) {
+        sd->card_status |= ERASE_PARAM;
+        sd->erase_start = INVALID_ADDRESS;
+        sd->erase_end = INVALID_ADDRESS;
+        return;
+    }
+
     sd->erase_start = INVALID_ADDRESS;
     sd->erase_end = INVALID_ADDRESS;
     sd->csd[14] |= 0x40;
 
-    memset(sd->data, 0xff, erase_len);
-    for (erase_addr = erase_start; erase_addr <= erase_end;
-         erase_addr += erase_len) {
+    /*
+     * The range ends with the block at erase_end. The guest waits while
+     * the card erases it, so erase with one request for each write
+     * protect group of an SDSC card, and with one for the whole range on
+     * other cards, which have no write protect groups.
+     */
+    erase_end = MIN(erase_end + erase_len, sd->size);
+    for (erase_addr = erase_start; erase_addr < erase_end;
+         erase_addr = next_addr) {
+        next_addr = erase_end;
         if (sdsc) {
             /* Only SDSC cards support write protect groups */
             wpnum = sd_addr_to_wpnum(erase_addr);
             assert(wpnum < sd->wp_group_bits);
+            next_addr = MIN((wpnum + 1) * WPGROUP_SIZE, erase_end);
             if (test_bit(wpnum, sd->wp_group_bmap)) {
                 sd->card_status |= WP_ERASE_SKIP;
                 continue;
             }
         }
-        sd_blk_write(sd, erase_addr, erase_len);
+        sd_blk_erase(sd, erase_addr, next_addr - erase_addr);
     }
 }
 

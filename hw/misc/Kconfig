@@ -214,3 +214,16 @@ config RP1
     select PL011
     select CADENCE
     select USB_DWC3
+
+config BCM2711_RNG200
+    bool
+
+config BCM2711_AVS_MONITOR
+    bool
+
+config BCM2712_PROPERTY
+    bool
+    select BCM2711_AVS_MONITOR
+
+config BRCMSTB_RESET
+    bool

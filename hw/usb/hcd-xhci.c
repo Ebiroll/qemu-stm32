@@ -822,9 +822,18 @@ static void xhci_er_reset(XHCIState *xhci, int v)
     }
     if (dma_memory_read(xhci->as, erstba, &seg, sizeof(seg),
                     MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
-        qemu_log_mask(LOG_GUEST_ERROR, "%s: DMA memory access failed!\n",
-                      __func__);
-        xhci_die(xhci);
+        /*
+         * Not fatal either: with only one half of ERSTBA written the
+         * address may not be memory at all. Where DMA addresses carry an
+         * offset above 4 GiB (RP1 behind the BCM2712's PCIe), a driver that
+         * writes the low dword first (QNX's) gets here on every start. A
+         * ring that is still unreadable once both halves are in stops the
+         * controller at its first event.
+         */
+        DPRINTF("xhci: event ring segment table at " DMA_ADDR_FMT
+                " is not readable\n", erstba);
+        intr->er_start = 0;
+        intr->er_size = 0;
         return;
     }
 
@@ -3104,7 +3113,11 @@ static void xhci_runtime_write(void *ptr, hwaddr reg,
         } else {
             intr->erstba_low = val & 0xffffffc0;
         }
-        /* Drivers that follow the spec write the high dword first */
+        /*
+         * Drivers that follow the spec write the high dword first (Linux);
+         * others write this one first (QNX). Either way the ring is read
+         * again when the other half arrives.
+         */
         xhci_er_reset(xhci, v);
         break;
     case 0x14: /* ERSTBA high */

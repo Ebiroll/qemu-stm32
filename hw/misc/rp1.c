@@ -300,7 +300,8 @@ static void rp1_realize(PCIDevice *pdev, Error **errp)
     memory_region_add_subregion(&s->periph, RP1_APBS_BASE, &s->apbs);
 
     for (i = 0; i < RP1_NUM_UARTS; i++) {
-        qdev_prop_set_chr(DEVICE(&s->uart[i]), "chardev", serial_hd(1 + i));
+        qdev_prop_set_chr(DEVICE(&s->uart[i]), "chardev",
+                          serial_hd(s->first_serial + i));
         sbd = SYS_BUS_DEVICE(&s->uart[i]);
         if (!sysbus_realize(sbd, errp)) {
             return;
@@ -369,6 +370,12 @@ static void rp1_init(Object *obj)
     }
 }
 
+static Property rp1_properties[] = {
+    /* Host serial port 0 is the SoC's debug UART; a board may take more */
+    DEFINE_PROP_UINT32("first-serial", RP1State, first_serial, 1),
+    DEFINE_PROP_END_OF_LIST(),
+};
+
 static void rp1_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -381,6 +388,7 @@ static void rp1_class_init(ObjectClass *klass, void *data)
     k->revision = 0;
     k->class_id = PCI_CLASS_NETWORK_ETHERNET;
     dc->reset = rp1_reset;
+    device_class_set_props(dc, rp1_properties);
     dc->desc = "Raspberry Pi RP1 south bridge";
     dc->user_creatable = false;
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);

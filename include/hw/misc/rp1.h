@@ -39,6 +39,9 @@ struct RP1State {
     MemoryRegion usb_dev_regs[RP1_NUM_USB];
     uint32_t usb_dev_reg[RP1_NUM_USB][0x900 / 4];
 
+    /* The first of the host serial ports (-serial) the UARTs take */
+    uint32_t first_serial;
+
     uint32_t *regs;
     uint32_t msix_cfg[RP1_NUM_IRQS];
     bool level[RP1_NUM_IRQS];

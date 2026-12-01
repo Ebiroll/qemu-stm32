@@ -14,15 +14,65 @@
 #include "hw/misc/bcm2835_powermgt.h"
 #include "migration/vmstate.h"
 #include "sysemu/runstate.h"
+#include "sysemu/watchdog.h"
 
 #define PASSWORD 0x5a000000
 #define PASSWORD_MASK 0xff000000
 
 #define R_RSTC 0x1c
-#define V_RSTC_RESET 0x20
+#define V_RSTC_WRCFG_MASK 0x30
+#define V_RSTC_WRCFG_FULL_RESET 0x20
 #define R_RSTS 0x20
+/* The boot partition, spread over bits 0, 2, 4, 6, 8 and 10 */
+#define V_RSTS_PARTITION_MASK 0x555
+#define V_RSTS_HADWRF 0x20 /* the watchdog caused a full reset */
+#define V_RSTS_HADPOR 0x1000 /* power-on reset */
 #define V_RSTS_POWEROFF 0x555 /* Linux uses partition 63 to indicate halt. */
 #define R_WDOG 0x24
+#define V_WDOG_TIME_MASK 0xfffff
+
+/* The watchdog counts down in 1/65536 s ticks. */
+#define WDOG_TICKS_PER_SEC 65536
+
+static bool bcm2835_powermgt_wdog_armed(BCM2835PowerMgtState *s)
+{
+    return (s->rstc & V_RSTC_WRCFG_MASK) == V_RSTC_WRCFG_FULL_RESET;
+}
+
+static void bcm2835_powermgt_wdog_start(BCM2835PowerMgtState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    timer_mod(&s->watchdog, now + muldiv64(s->wdog, NANOSECONDS_PER_SECOND,
+                                           WDOG_TICKS_PER_SEC));
+}
+
+/* Ticks left before the watchdog fires, rounded up while it runs. */
+static uint32_t bcm2835_powermgt_wdog_left(BCM2835PowerMgtState *s)
+{
+    int64_t left;
+
+    if (!timer_pending(&s->watchdog)) {
+        return s->wdog;
+    }
+    left = timer_expire_time_ns(&s->watchdog) -
+           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    return DIV_ROUND_UP(MAX(left, 0) * WDOG_TICKS_PER_SEC,
+                        NANOSECONDS_PER_SECOND);
+}
+
+static void bcm2835_powermgt_wdog_expired(void *opaque)
+{
+    BCM2835PowerMgtState *s = opaque;
+
+    s->wdog = 0;
+    s->rsts = (s->rsts & ~V_RSTS_HADPOR) | V_RSTS_HADWRF;
+    if ((s->rsts & V_RSTS_PARTITION_MASK) == V_RSTS_POWEROFF) {
+        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+    } else {
+        watchdog_perform_action();
+    }
+}
 
 static uint64_t bcm2835_powermgt_read(void *opaque, hwaddr offset,
                                       unsigned size)
@@ -38,7 +88,7 @@ static uint64_t bcm2835_powermgt_read(void *opaque, hwaddr offset,
         res = s->rsts;
         break;
     case R_WDOG:
-        res = s->wdog;
+        res = bcm2835_powermgt_wdog_left(s);
         break;
 
     default:
@@ -56,6 +106,7 @@ static void bcm2835_powermgt_write(void *opaque, hwaddr offset,
                                    uint64_t value, unsigned size)
 {
     BCM2835PowerMgtState *s = (BCM2835PowerMgtState *)opaque;
+    bool was_armed;
 
     if ((value & PASSWORD_MASK) != PASSWORD) {
         qemu_log_mask(LOG_GUEST_ERROR,
@@ -69,29 +120,31 @@ static void bcm2835_powermgt_write(void *opaque, hwaddr offset,
 
     switch (offset) {
     case R_RSTC:
+        was_armed = bcm2835_powermgt_wdog_armed(s);
         s->rstc = value;
-        if (value & V_RSTC_RESET) {
-            if ((s->rsts & 0xfff) == V_RSTS_POWEROFF) {
-                // OLAS - 
-                 /* Enable the wdog timer */
-                 // val = in32(base + BCM2711_PM_RSTC) & PM_RSTC_WRCFG_CLR;
-                 // val |= (PM_PASSWORD | PM_RSTC_WRCFG_FULL_RESET);
-                 // out32(base + BCM2711_PM_RSTC, val);
-               // qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
-            } else {
-               // qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
-            }
+        if ((value & V_RSTC_WRCFG_MASK) != 0 &&
+            (value & V_RSTC_WRCFG_MASK) != V_RSTC_WRCFG_FULL_RESET) {
+            /* Only the full reset is used by the firmware and Linux */
+            qemu_log_mask(LOG_UNIMP,
+                          "bcm2835_powermgt_write: RSTC WRCFG 0x%"PRIx64
+                          ", only a full reset is modelled\n",
+                          value & V_RSTC_WRCFG_MASK);
+        }
+        if (bcm2835_powermgt_wdog_armed(s) && !was_armed) {
+            bcm2835_powermgt_wdog_start(s);
+        } else if (!bcm2835_powermgt_wdog_armed(s) && was_armed) {
+            s->wdog = bcm2835_powermgt_wdog_left(s);
+            timer_del(&s->watchdog);
         }
         break;
     case R_RSTS:
-        qemu_log_mask(LOG_UNIMP,
-                      "bcm2835_powermgt_write: RSTS\n");
         s->rsts = value;
         break;
     case R_WDOG:
-        //qemu_log_mask(LOG_UNIMP,
-        //              "bcm2835_powermgt_write: WDOG\n");
-        s->wdog = value;
+        s->wdog = value & V_WDOG_TIME_MASK;
+        if (bcm2835_powermgt_wdog_armed(s)) {
+            bcm2835_powermgt_wdog_start(s);
+        }
         break;
 
     default:
@@ -110,6 +163,24 @@ static const MemoryRegionOps bcm2835_powermgt_ops = {
     .impl.max_access_size = 4,
 };
 
+static bool bcm2835_powermgt_watchdog_needed(void *opaque)
+{
+    BCM2835PowerMgtState *s = opaque;
+
+    return timer_pending(&s->watchdog);
+}
+
+static const VMStateDescription vmstate_bcm2835_powermgt_watchdog = {
+    .name = TYPE_BCM2835_POWERMGT "/watchdog",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = bcm2835_powermgt_watchdog_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER(watchdog, BCM2835PowerMgtState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_bcm2835_powermgt = {
     .name = TYPE_BCM2835_POWERMGT,
     .version_id = 1,
@@ -119,6 +190,10 @@ static const VMStateDescription vmstate_bcm2835_powermgt = {
         VMSTATE_UINT32(rsts, BCM2835PowerMgtState),
         VMSTATE_UINT32(wdog, BCM2835PowerMgtState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_bcm2835_powermgt_watchdog,
+        NULL
     }
 };
 
@@ -129,15 +204,30 @@ static void bcm2835_powermgt_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &bcm2835_powermgt_ops, s,
                           TYPE_BCM2835_POWERMGT, 0x200);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
+    timer_init_ns(&s->watchdog, QEMU_CLOCK_VIRTUAL,
+                  bcm2835_powermgt_wdog_expired, s);
+}
+
+static void bcm2835_powermgt_realize(DeviceState *dev, Error **errp)
+{
+    BCM2835PowerMgtState *s = BCM2835_POWERMGT(dev);
+
+    /* https://elinux.org/BCM2835_registers#PM */
+    s->rsts = V_RSTS_HADPOR;
 }
 
 static void bcm2835_powermgt_reset(DeviceState *dev)
 {
     BCM2835PowerMgtState *s = BCM2835_POWERMGT(dev);
 
-    /* https://elinux.org/BCM2835_registers#PM */
+    timer_del(&s->watchdog);
+    /*
+     * https://elinux.org/BCM2835_registers#PM
+     *
+     * RSTS is what the boot code reads to learn why it was started and
+     * which partition to boot, so it survives a system reset.
+     */
     s->rstc = 0x00000102;
-    s->rsts = 0x00001000;
     s->wdog = 0x00000000;
 }
 
@@ -145,6 +235,7 @@ static void bcm2835_powermgt_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    dc->realize = bcm2835_powermgt_realize;
     dc->reset = bcm2835_powermgt_reset;
     dc->vmsd = &vmstate_bcm2835_powermgt;
 }

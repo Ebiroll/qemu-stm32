@@ -346,6 +346,13 @@ static void aarch64_a72_initfn(Object *obj)
     define_cortex_a72_a57_a53_cp_reginfo(cpu);
 }
 
+/*
+ * The Cortex-A76's IMPLEMENTATION DEFINED registers are those of the
+ * Neoverse N1 derived from it. Firmware such as TF-A writes them in errata
+ * workarounds and in the core power-down sequence.
+ */
+static void define_neoverse_n1_cp_reginfo(ARMCPU *cpu);
+
 static void aarch64_a76_initfn(Object *obj)
 {
     ARMCPU *cpu = ARM_CPU(obj);
@@ -413,6 +420,8 @@ static void aarch64_a76_initfn(Object *obj)
 
     /* From D5.1 AArch64 PMU register summary */
     cpu->isar.reset_pmcr_el0 = 0x410b3000;
+
+    define_neoverse_n1_cp_reginfo(cpu);
 }
 
 static void aarch64_a64fx_initfn(Object *obj)

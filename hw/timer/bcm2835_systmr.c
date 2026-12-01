@@ -8,8 +8,8 @@
  * Datasheet: BCM2835 ARM Peripherals (C6357-M-1398)
  * https://www.raspberrypi.org/app/uploads/2012/02/BCM2835-ARM-Peripherals.pdf
  *
- * Only the free running 64-bit counter is implemented.
- * The 4 COMPARE registers and the interruption are not implemented.
+ * A free running 64-bit counter at 1 MHz and four 32-bit comparators, each
+ * raising its own interrupt when the low word of the counter matches it.
  */
 
 #include "qemu/osdep.h"
@@ -122,6 +122,10 @@ static void bcm2835_systmr_reset(DeviceState *dev)
 {
     BCM2835SystemTimerState *s = BCM2835_SYSTIMER(dev);
 
+    for (size_t i = 0; i < ARRAY_SIZE(s->tmr); i++) {
+        timer_del(&s->tmr[i].timer);
+        qemu_set_irq(s->tmr[i].irq, 0);
+    }
     memset(&s->reg, 0, sizeof(s->reg));
 }
 
@@ -142,6 +146,43 @@ static void bcm2835_systmr_realize(DeviceState *dev, Error **errp)
     }
 }
 
+static bool bcm2835_systmr_timers_needed(void *opaque)
+{
+    BCM2835SystemTimerState *s = opaque;
+
+    for (size_t i = 0; i < ARRAY_SIZE(s->tmr); i++) {
+        if (timer_pending(&s->tmr[i].timer)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const VMStateDescription bcm2835_systmr_compare_vmstate = {
+    .name = "bcm2835_sys_timer/compare",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER(timer, BCM2835SystemTimerCompare),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+/* Armed comparators; a stream without them has none armed */
+static const VMStateDescription bcm2835_systmr_timers_vmstate = {
+    .name = "bcm2835_sys_timer/timers",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = bcm2835_systmr_timers_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(tmr, BCM2835SystemTimerState,
+                             BCM2835_SYSTIMER_COUNT, 1,
+                             bcm2835_systmr_compare_vmstate,
+                             BCM2835SystemTimerCompare),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription bcm2835_systmr_vmstate = {
     .name = "bcm2835_sys_timer",
     .version_id = 1,
@@ -151,6 +192,10 @@ static const VMStateDescription bcm2835_systmr_vmstate = {
         VMSTATE_UINT32_ARRAY(reg.compare, BCM2835SystemTimerState,
                              BCM2835_SYSTIMER_COUNT),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &bcm2835_systmr_timers_vmstate,
+        NULL
     }
 };
 

@@ -1507,6 +1507,20 @@ static void gic_dist_writel(void *opaque, hwaddr offset,
             mask = ALL_CPU_MASK;
             break;
         }
+        if (s->security_extn) {
+            /*
+             * NSATT selects the group an SGI must be configured as on its
+             * target to be forwarded there; a Non-secure write only ever
+             * raises Group 1 SGIs, whatever its NSATT bit.
+             */
+            bool group1 = !attrs.secure || (value & (1 << 15));
+
+            for (target_cpu = 0; target_cpu < GIC_NCPU; target_cpu++) {
+                if (GIC_DIST_TEST_GROUP(irq, 1 << target_cpu) != group1) {
+                    mask &= ~(1 << target_cpu);
+                }
+            }
+        }
         GIC_DIST_SET_PENDING(irq, mask);
         target_cpu = ctz32(mask);
         while (target_cpu < GIC_NCPU) {

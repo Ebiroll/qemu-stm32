@@ -51,3 +51,10 @@ npcm7xx_smbus_recv_fifo(const char *id, uint8_t received, uint8_t expected) "%s 
 
 pca954x_write_bytes(uint8_t value) "PCA954X write data: 0x%02x"
 pca954x_read_data(uint8_t value) "PCA954X read data: 0x%02x"
+
+
+# brcmstb_i2c.c
+brcmstb_i2c_read(const char *id, uint64_t offset, uint32_t value) "%s: offset 0x%02" PRIx64 " value 0x%08" PRIx32
+brcmstb_i2c_write(const char *id, uint64_t offset, uint64_t value) "%s: offset 0x%02" PRIx64 " value 0x%08" PRIx64
+brcmstb_i2c_transfer(const char *id, uint8_t address, bool read, unsigned int count, uint32_t enable) "%s: address 0x%02x read %d count %u IIC_ENABLE 0x%02" PRIx32
+brcmstb_i2c_done(const char *id, bool nack) "%s: nack %d"
