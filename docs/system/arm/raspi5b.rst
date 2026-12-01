@@ -160,10 +160,36 @@ With a second ``-serial`` backend UARTA is that backend's, for a
 controller outside QEMU. The ``raspi5`` machine has the same controller on
 the same UART, powered from the start as it has no GPIO.
 
+Wi-Fi
+-----
+
+``-machine raspi5b,sdio-wifi=on`` attaches the Wi-Fi half of the radio, a
+CYW43455 SDIO card, to SDIO2. It is the experimental endpoint of the
+`qemu-pi5 fork <https://github.com/kmehltretter82/qemu-pi5>`_ (branch
+``wifi-local-review-20261020``), in ``hw/sd/cyw43455_sdio.c.inc``. It runs
+no firmware and has no radio: it answers what Linux's ``brcmfmac`` asks,
+offers one open network, ``qemu-cyw43455``, and joins it by itself.
+
+* Its backend is the one given with ``-nic user,model=cyw43455-sdio``. A
+  plain ``-nic`` goes to RP1's Ethernet.
+* The guest needs a device tree with the radio's node, so ``-dtb``: the
+  built-in tree has none and leaves SDIO2 disabled.
+* It is off by default, and ``WL_ON`` (GPIO 28) is not connected to it:
+  the card answers whatever the line's level.
+* SDHCI gained the SDIO card interrupt for it, as a level from the card.
+* Its migration state is the fork's and is not supported here.
+
+Other boards
+------------
+
+``raspi500`` and ``raspi500p`` are the Pi 500 and Pi 500+: the same
+machine with 8 GiB and 16 GiB of RAM, their own model name and, for the
+Pi 500, its revision code. The keyboard and the 500+'s NVMe drive are not
+modelled, and the 500+'s revision type is the Pi 500's.
+
 Missing devices
 ---------------
 
-* The Wi-Fi radio on SDIO2
 * The power LED, which RP1 drives
 * Power domains (only V3D's is driven by Linux on this SoC)
 * Display (HVS, HDMI), V3D and ISP

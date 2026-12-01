@@ -5902,7 +5902,11 @@ static void test_pcie_preinit(void)
         g_assert_cmphex(pcie_readl(qts, 2, PCIE_BASE_HI(0)), ==, 0x1f);
         g_assert_cmphex(pcie_readl(qts, 2, PCIE_LIMIT_HI(0)), ==, 0x1f);
         g_assert_cmphex(pcie_readl(qts, 2, PCIE_BAR_LO(2)), ==, 21);
-        g_assert_cmphex(pcie_readl(qts, 2, PCIE_BAR_HI(2)), ==, 0x10);
+        g_assert_cmphex(pcie_readl(qts, 2, PCIE_BAR_HI(2)), ==, 0);
+        /* The MIP's doorbell page, at the top of the 40-bit PCI space */
+        g_assert_cmphex(pcie_readl(qts, 2, PCIE_BAR_LO(1)), ==, 0xfffff01c);
+        g_assert_cmphex(pcie_readl(qts, 2, PCIE_BAR_HI(1)), ==, 0xff);
+        g_assert_cmphex(pcie_readl(qts, 2, PCIE_REMAP_LO(1)), ==, 0x00130001);
         g_assert_cmphex(pcie_readl(qts, 2, PCIE_REMAP_LO(2)), ==,
                         PCIE_REMAP_ACCESS_EN);
         g_assert_cmphex(pcie_readl(qts, 2, CFG_BUSES), ==, 0x010100);
@@ -5917,13 +5921,12 @@ static void test_pcie_preinit(void)
         g_assert_cmphex(qtest_readl(qts, PCIE2_PREINIT_CPU + EDU_ID), ==,
                         EDU_ID_VALUE);
 
-        /* RAM at PCI 0x10_0000_0000, through RC_BAR2, both ways */
+        /* RAM at PCI 0, as the firmware leaves it, through RC_BAR2, both ways */
         qtest_memwrite(qts, 0x100000, pattern, sizeof(pattern));
         memset(buf, 0, sizeof(buf));
         qtest_memwrite(qts, 0x200000, buf, sizeof(buf));
-        edu2_dma(qts, PCIE_DMA_BASE + 0x100000, EDU_DMA_BUF, 0);
-        edu2_dma(qts, EDU_DMA_BUF, PCIE_DMA_BASE + 0x200000,
-                 EDU_DMA_TO_PCI);
+        edu2_dma(qts, 0x100000, EDU_DMA_BUF, 0);
+        edu2_dma(qts, EDU_DMA_BUF, 0x200000, EDU_DMA_TO_PCI);
         qtest_memread(qts, 0x200000, buf, sizeof(buf));
         g_assert_cmpmem(buf, sizeof(buf), pattern, sizeof(pattern));
 

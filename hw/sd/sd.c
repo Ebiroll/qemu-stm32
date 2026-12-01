@@ -41,6 +41,7 @@
 #include "hw/sd/sd.h"
 #include "hw/sd/sdcard_legacy.h"
 #include "migration/vmstate.h"
+#include "migration/blocker.h"
 #include "qapi/error.h"
 #include "qemu/bitmap.h"
 #include "hw/qdev-properties.h"
@@ -50,6 +51,9 @@
 #include "qemu/log.h"
 #include "qemu/guest-random.h"
 #include "qemu/module.h"
+#include "net/checksum.h"
+#include "net/eth.h"
+#include "net/net.h"
 #include "sdmmc-internal.h"
 #include "trace.h"
 
@@ -3362,3 +3366,6 @@ static const TypeInfo sd_types[] = {
 };
 
 DEFINE_TYPES(sd_types)
+
+/* The CYW43455 SDIO (Wi-Fi) endpoint, a card of its own kind on the SD bus */
+#include "cyw43455_sdio.c.inc"

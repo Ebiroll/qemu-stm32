@@ -930,14 +930,33 @@ static uint32_t bcm2712_fdt_clock(void *fdt, const char *name,
 
 static void bcm2712_fdt_cpus(BCM2712State *s, void *fdt, uint32_t *phandles)
 {
+    uint32_t l3_phandle;
+
     qemu_fdt_add_subnode(fdt, "/cpus");
     qemu_fdt_setprop_cell(fdt, "/cpus", "#address-cells", 1);
     qemu_fdt_setprop_cell(fdt, "/cpus", "#size-cells", 0);
+
+    /*
+     * The caches, as bcm2712.dtsi describes them: 64 KiB of L1 each for
+     * instructions and data and 512 KiB of L2 a core, and 2 MiB of L3 for
+     * all. They are a description only: no cache is modelled.
+     */
+    l3_phandle = qemu_fdt_alloc_phandle(fdt);
+    qemu_fdt_add_subnode(fdt, "/cpus/l3-cache");
+    qemu_fdt_setprop_string(fdt, "/cpus/l3-cache", "compatible", "cache");
+    qemu_fdt_setprop_cell(fdt, "/cpus/l3-cache", "cache-size", 0x200000);
+    qemu_fdt_setprop_cell(fdt, "/cpus/l3-cache", "cache-line-size", 64);
+    qemu_fdt_setprop_cell(fdt, "/cpus/l3-cache", "cache-sets", 2048);
+    qemu_fdt_setprop_cell(fdt, "/cpus/l3-cache", "cache-level", 3);
+    qemu_fdt_setprop(fdt, "/cpus/l3-cache", "cache-unified", NULL, 0);
+    qemu_fdt_setprop_cell(fdt, "/cpus/l3-cache", "phandle", l3_phandle);
 
     /* In reverse, since libfdt adds each subnode first */
     for (int i = s->num_cpus - 1; i >= 0; i--) {
         uint32_t mpidr = i << ARM_AFF1_SHIFT;
         g_autofree char *path = g_strdup_printf("/cpus/cpu@%x", mpidr);
+        g_autofree char *l2 = g_strdup_printf("%s/l2-cache", path);
+        uint32_t l2_phandle = qemu_fdt_alloc_phandle(fdt);
 
         phandles[i] = qemu_fdt_alloc_phandle(fdt);
         qemu_fdt_add_subnode(fdt, path);
@@ -946,6 +965,23 @@ static void bcm2712_fdt_cpus(BCM2712State *s, void *fdt, uint32_t *phandles)
         qemu_fdt_setprop_cell(fdt, path, "reg", mpidr);
         qemu_fdt_setprop_string(fdt, path, "enable-method", "psci");
         qemu_fdt_setprop_cell(fdt, path, "phandle", phandles[i]);
+        qemu_fdt_setprop_cell(fdt, path, "d-cache-size", 0x10000);
+        qemu_fdt_setprop_cell(fdt, path, "d-cache-line-size", 64);
+        qemu_fdt_setprop_cell(fdt, path, "d-cache-sets", 256);
+        qemu_fdt_setprop_cell(fdt, path, "i-cache-size", 0x10000);
+        qemu_fdt_setprop_cell(fdt, path, "i-cache-line-size", 64);
+        qemu_fdt_setprop_cell(fdt, path, "i-cache-sets", 256);
+        qemu_fdt_setprop_cell(fdt, path, "next-level-cache", l2_phandle);
+
+        qemu_fdt_add_subnode(fdt, l2);
+        qemu_fdt_setprop_string(fdt, l2, "compatible", "cache");
+        qemu_fdt_setprop_cell(fdt, l2, "cache-size", 0x80000);
+        qemu_fdt_setprop_cell(fdt, l2, "cache-line-size", 64);
+        qemu_fdt_setprop_cell(fdt, l2, "cache-sets", 1024);
+        qemu_fdt_setprop_cell(fdt, l2, "cache-level", 2);
+        qemu_fdt_setprop(fdt, l2, "cache-unified", NULL, 0);
+        qemu_fdt_setprop_cell(fdt, l2, "next-level-cache", l3_phandle);
+        qemu_fdt_setprop_cell(fdt, l2, "phandle", l2_phandle);
     }
 }
 

@@ -1886,9 +1886,9 @@ static uint32_t gic_compute_elrsr(GICState *s, int cpu, int lr_start)
     return ret;
 }
 
-static void gic_vmcr_write(GICState *s, uint32_t value, MemTxAttrs attrs)
+static void gic_vmcr_write(GICState *s, int vcpu, uint32_t value,
+                           MemTxAttrs attrs)
 {
-    int vcpu = gic_get_current_vcpu(s);
     uint32_t ctlr;
     uint32_t abpr;
     uint32_t bpr;
@@ -1987,7 +1987,7 @@ static MemTxResult gic_hyp_write(void *opaque, int cpu, hwaddr addr,
         break;
 
     case A_GICH_VMCR: /* Virtual Machine Control */
-        gic_vmcr_write(s, value, attrs);
+        gic_vmcr_write(s, vcpu, value, attrs);
         break;
 
     case A_GICH_APR: /* Active Priorities */
@@ -2053,7 +2053,8 @@ static MemTxResult gic_do_hyp_write(void *opaque, hwaddr addr,
     GICState *s = *backref;
     int id = (backref - s->backref);
 
-    return gic_hyp_write(s, id + GIC_NCPU, addr, value, attrs);
+    /* gic_hyp_write() takes the physical CPU, as gic_hyp_read() does */
+    return gic_hyp_write(s, id, addr, value, attrs);
 
 }
 
@@ -2161,12 +2162,29 @@ static void arm_gic_realize(DeviceState *dev, Error **errp)
 
 }
 
+static void arm_gic_reset_hold(Object *obj)
+{
+    GICState *s = ARM_GIC(obj);
+    ARMGICClass *agc = ARM_GIC_GET_CLASS(s);
+
+    agc->parent_phases.hold(obj);
+
+    /* Reset register state must also deassert the externally visible IRQs. */
+    gic_update(s);
+    if (s->virt_extn) {
+        gic_update_virt(s);
+    }
+}
+
 static void arm_gic_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     ARMGICClass *agc = ARM_GIC_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     device_class_set_parent_realize(dc, arm_gic_realize, &agc->parent_realize);
+    resettable_class_set_parent_phases(rc, NULL, arm_gic_reset_hold, NULL,
+                                       &agc->parent_phases);
 }
 
 static const TypeInfo arm_gic_info = {

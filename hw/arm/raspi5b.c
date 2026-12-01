@@ -52,7 +52,23 @@
 #include <libfdt.h>
 
 #define TYPE_RASPI5B_MACHINE MACHINE_TYPE_NAME("raspi5b")
-OBJECT_DECLARE_SIMPLE_TYPE(Raspi5bMachineState, RASPI5B_MACHINE)
+OBJECT_DECLARE_TYPE(Raspi5bMachineState, Raspi5bMachineClass, RASPI5B_MACHINE)
+
+/*
+ * The boards built around the same BCM2712 and RP1: the Pi 5, and the
+ * Pi 500 and Pi 500+ keyboard computers (as in the qemu-pi5 fork). They
+ * differ here in their name, their memory and their revision code only;
+ * the keyboard and the 500+'s NVMe drive are not modelled.
+ */
+struct Raspi5bMachineClass {
+    MachineClass parent_class;
+
+    const char *dt_compat;      /* the root node's compatible list */
+    size_t dt_compat_size;
+    const char *model;
+    uint32_t rev_type;          /* the type field of the revision code */
+    uint64_t fixed_ram_size;    /* 0: any size the Pi 5 was built with */
+};
 
 struct Raspi5bMachineState {
     /*< private >*/
@@ -80,6 +96,8 @@ struct Raspi5bMachineState {
     /* The RP1 south bridge on PCIe2 */
     bool rp1_present;
     PCIDevice *rp1;
+    /* The radio's Wi-Fi half, an SDIO card on SDIO2 */
+    bool sdio_wifi;
     /*
      * The firmware's boot count: boots since power-on, in 8 bits, which it
      * keeps in a register a reset leaves alone
@@ -247,15 +265,16 @@ FIELD(REV_CODE, MEMORY_SIZE,   20, 3)
 FIELD(REV_CODE, STYLE,         23, 1)
 
 #define REV_TYPE_5B             0x17
+#define REV_TYPE_500            0x19
 #define REV_PROCESSOR_BCM2712   4
 #define REV_MANUFACTURER_SONY   0
 
-static uint32_t raspi5b_board_rev(uint64_t ram_size)
+static uint32_t raspi5b_board_rev(uint32_t type, uint64_t ram_size)
 {
     uint32_t rev = 0;
 
     rev = FIELD_DP32(rev, REV_CODE, REVISION, 0);        /* 1.0 */
-    rev = FIELD_DP32(rev, REV_CODE, TYPE, REV_TYPE_5B);
+    rev = FIELD_DP32(rev, REV_CODE, TYPE, type);
     rev = FIELD_DP32(rev, REV_CODE, PROCESSOR, REV_PROCESSOR_BCM2712);
     rev = FIELD_DP32(rev, REV_CODE, MANUFACTURER, REV_MANUFACTURER_SONY);
     /* Encoded as log2(size / 256 MiB) */
@@ -549,15 +568,16 @@ static void raspi5b_fdt_sd_slot(void *fdt)
  */
 static void *raspi5b_get_dtb(const struct arm_boot_info *info, int *size)
 {
-    static const char compat[] = "raspberrypi,5-model-b\0brcm,bcm2712";
     Raspi5bMachineState *s = container_of(info, Raspi5bMachineState, binfo);
+    Raspi5bMachineClass *rmc = RASPI5B_MACHINE_GET_CLASS(s);
     void *fdt = create_device_tree(size);
 
     if (!fdt) {
         return NULL;
     }
-    qemu_fdt_setprop(fdt, "/", "compatible", compat, sizeof(compat));
-    qemu_fdt_setprop_string(fdt, "/", "model", "Raspberry Pi 5 Model B");
+    qemu_fdt_setprop(fdt, "/", "compatible", rmc->dt_compat,
+                     rmc->dt_compat_size);
+    qemu_fdt_setprop_string(fdt, "/", "model", rmc->model);
     qemu_fdt_setprop_cell(fdt, "/", "#address-cells", 2);
     qemu_fdt_setprop_cell(fdt, "/", "#size-cells", 2);
 
@@ -635,7 +655,8 @@ static void raspi5b_boot_values(const Raspi5bMachineState *s,
  */
 static void raspi5b_fdt_identity(const Raspi5bMachineState *s, void *fdt)
 {
-    g_autofree char *model = g_strdup_printf("Raspberry Pi 5 Model B Rev 1.%u",
+    g_autofree char *model = g_strdup_printf("%s Rev 1.%u",
+        RASPI5B_MACHINE_GET_CLASS(s)->model,
         FIELD_EX32(s->board_rev, REV_CODE, REVISION));
     g_autofree char *serial = g_strdup_printf("%016" PRIx64, s->serial);
 
@@ -851,6 +872,10 @@ static void raspi5b_modify_dtb(const struct arm_boot_info *info, void *fdt)
     /* No match yields an empty list; errors mean a corrupt blob */
     for (int i = 0; i < ARRAY_SIZE(raspi5b_unmodelled_compatibles); i++) {
         const char *compat = raspi5b_unmodelled_compatibles[i];
+
+        if (s->sdio_wifi && !strcmp(compat, "brcm,bcm4329-fmac")) {
+            continue;       /* modelled with sdio-wifi=on */
+        }
         g_auto(GStrv) paths = qemu_fdt_node_path(fdt, NULL, compat,
                                                  &error_fatal);
 
@@ -1362,6 +1387,27 @@ static void raspi5b_carry_reset(Raspi5bMachineState *s)
  */
 #define RASPI5B_RP1_FIRST_SERIAL        2
 
+/*
+ * The Wi-Fi half of the board's CYW43455 radio: an SDIO card soldered to
+ * SDIO2. It is the experimental endpoint of the qemu-pi5 fork, enough for
+ * Linux's brcmfmac to bring an interface up; it runs no firmware and has
+ * no radio. Its network backend is the one given with
+ * -nic ...,model=cyw43455-sdio; no other NIC option reaches it.
+ */
+static void raspi5b_create_wifi(Raspi5bMachineState *s)
+{
+    DeviceState *wifi;
+
+    if (!s->sdio_wifi) {
+        return;
+    }
+    wifi = qdev_new(TYPE_CYW43455_SDIO);
+    qdev_prop_set_uint32(wifi, "hardware-profile", CYW43455_SDIO_PROFILE_PI5);
+    qemu_configure_nic_device(wifi, false, NULL);
+    qdev_realize_and_unref(wifi, BUS(&s->soc.sdio[1].sdhci.sdbus),
+                           &error_fatal);
+}
+
 static void raspi5b_create_rp1(Raspi5bMachineState *s)
 {
     PCIBus *bus = PCI_BUS(qdev_get_child_bus(DEVICE(&s->soc.pcie[2]),
@@ -1422,6 +1468,13 @@ static void raspi5b_machine_init(MachineState *machine)
     Raspi5bMachineState *s = RASPI5B_MACHINE(machine);
     DeviceState *soc;
 
+    if (RASPI5B_MACHINE_GET_CLASS(s)->fixed_ram_size &&
+        machine->ram_size != RASPI5B_MACHINE_GET_CLASS(s)->fixed_ram_size) {
+        error_report("%s has %" PRIu64 " GiB of RAM",
+                     MACHINE_GET_CLASS(machine)->name,
+                     RASPI5B_MACHINE_GET_CLASS(s)->fixed_ram_size / GiB);
+        exit(EXIT_FAILURE);
+    }
     if (!is_power_of_2(machine->ram_size) ||
         machine->ram_size < BCM2712_RAM_SIZE_MIN ||
         machine->ram_size > BCM2712_RAM_SIZE_MAX) {
@@ -1456,7 +1509,8 @@ static void raspi5b_machine_init(MachineState *machine)
                      BCM2712_VC_RAM_BASE);
         exit(EXIT_FAILURE);
     }
-    s->board_rev = raspi5b_board_rev(machine->ram_size);
+    s->board_rev = raspi5b_board_rev(RASPI5B_MACHINE_GET_CLASS(s)->rev_type,
+                                     machine->ram_size);
 
     memory_region_add_subregion(get_system_memory(), BCM2712_RAM_BASE,
                                 machine->ram);
@@ -1477,6 +1531,7 @@ static void raspi5b_machine_init(MachineState *machine)
     raspi5b_wire_gpio(s);
     raspi5b_sd_card(s);
     raspi5b_create_rp1(s);
+    raspi5b_create_wifi(s);
     /* A monitor on HDMI0 */
     i2c_slave_create_simple(s->soc.ddc[0].bus, TYPE_I2CDDC,
                             RASPI5B_DDC_EDID_ADDR);
@@ -1601,6 +1656,16 @@ static void raspi5b_set_rp1(Object *obj, bool value, Error **errp)
     RASPI5B_MACHINE(obj)->rp1_present = value;
 }
 
+static bool raspi5b_get_sdio_wifi(Object *obj, Error **errp)
+{
+    return RASPI5B_MACHINE(obj)->sdio_wifi;
+}
+
+static void raspi5b_set_sdio_wifi(Object *obj, bool value, Error **errp)
+{
+    RASPI5B_MACHINE(obj)->sdio_wifi = value;
+}
+
 static bool raspi5b_get_builtin_dtb(Object *obj, Error **errp)
 {
     return RASPI5B_MACHINE(obj)->builtin_dtb;
@@ -1722,8 +1787,14 @@ static void raspi5b_machine_class_init(ObjectClass *oc, void *data)
         ARM_CPU_TYPE_NAME("cortex-a76"),
         NULL
     };
+    static const char compat[] = "raspberrypi,5-model-b\0brcm,bcm2712";
     MachineClass *mc = MACHINE_CLASS(oc);
+    Raspi5bMachineClass *rmc = RASPI5B_MACHINE_CLASS(oc);
 
+    rmc->dt_compat = compat;
+    rmc->dt_compat_size = sizeof(compat);
+    rmc->model = "Raspberry Pi 5 Model B";
+    rmc->rev_type = REV_TYPE_5B;
     mc->desc = "Raspberry Pi 5 Model B (BCM2712)";
     mc->init = raspi5b_machine_init;
     mc->reset = raspi5b_machine_reset;
@@ -1769,6 +1840,14 @@ static void raspi5b_machine_class_init(ObjectClass *oc, void *data)
         "0x10_0000_0000, and RP1's BARs assigned. "
         "When off (the default, as the firmware resets it), PCIe2 starts "
         "in reset");
+
+    object_class_property_add_bool(oc, "sdio-wifi", raspi5b_get_sdio_wifi,
+                                   raspi5b_set_sdio_wifi);
+    object_class_property_set_description(oc, "sdio-wifi",
+        "Attach the experimental CYW43455 Wi-Fi endpoint to SDIO2 (off by "
+        "default). Give it a backend with -nic ...,model=cyw43455-sdio, and "
+        "a device tree with the radio's node (-dtb): the built-in tree has "
+        "none");
 
     object_class_property_add_bool(oc, "rp1", raspi5b_get_rp1,
                                    raspi5b_set_rp1);
@@ -1835,13 +1914,49 @@ static void raspi5b_machine_class_init(ObjectClass *oc, void *data)
         "bits; a running machine reads its boots so far");
 }
 
+static void raspi500_machine_class_init(ObjectClass *oc, void *data)
+{
+    static const char compat[] = "raspberrypi,500\0brcm,bcm2712";
+    MachineClass *mc = MACHINE_CLASS(oc);
+    Raspi5bMachineClass *rmc = RASPI5B_MACHINE_CLASS(oc);
+
+    rmc->dt_compat = compat;
+    rmc->dt_compat_size = sizeof(compat);
+    rmc->model = "Raspberry Pi 500";
+    rmc->rev_type = REV_TYPE_500;
+    rmc->fixed_ram_size = 8 * GiB;
+    mc->desc = "Raspberry Pi 500 (BCM2712)";
+    mc->default_ram_size = 8 * GiB;
+}
+
+static void raspi500p_machine_class_init(ObjectClass *oc, void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    Raspi5bMachineClass *rmc = RASPI5B_MACHINE_CLASS(oc);
+
+    /* The same tree as the Pi 500; its own revision type is not known here */
+    rmc->model = "Raspberry Pi 500+";
+    rmc->fixed_ram_size = 16 * GiB;
+    mc->desc = "Raspberry Pi 500+ (BCM2712)";
+    mc->default_ram_size = 16 * GiB;
+}
+
 static const TypeInfo raspi5b_machine_types[] = {
     {
         .name           = TYPE_RASPI5B_MACHINE,
         .parent         = TYPE_MACHINE,
         .instance_size  = sizeof(Raspi5bMachineState),
+        .class_size     = sizeof(Raspi5bMachineClass),
         .class_init     = raspi5b_machine_class_init,
         .instance_init  = raspi5b_machine_instance_init,
+    }, {
+        .name           = MACHINE_TYPE_NAME("raspi500"),
+        .parent         = TYPE_RASPI5B_MACHINE,
+        .class_init     = raspi500_machine_class_init,
+    }, {
+        .name           = MACHINE_TYPE_NAME("raspi500p"),
+        .parent         = TYPE_RASPI5B_MACHINE,
+        .class_init     = raspi500p_machine_class_init,
     },
 };
 

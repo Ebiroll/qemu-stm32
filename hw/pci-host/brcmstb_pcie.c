@@ -1003,9 +1003,19 @@ static void brcmstb_pcie_host_realize(DeviceState *dev, Error **errp)
 #define BRCMSTB_PCIE_PREINIT_OUT_BELOW_TOP (4 * GiB)
 #define BRCMSTB_PCIE_PREINIT_OUT_SIZE   (1 * GiB)
 #define BRCMSTB_PCIE_PREINIT_OUT_PCI    0x80000000u
+/*
+ * Inbound, as "msix-rp1 -d" read them from a Pi 5 the firmware had set up
+ * (pciex4_reset=0): RAM at PCI address 0, not at the 64 GiB Linux moves it
+ * to, and the MIP's doorbell page at the top of the 40-bit space.
+ *   win1: cfg 0xfffff01c/0x000000ff remap 0x00130001/0x00000010
+ *   win2: cfg 0x00000015/0x00000000 remap 0x00000001/0x00000000
+ */
 #define BRCMSTB_PCIE_PREINIT_IN_BAR     2
-#define BRCMSTB_PCIE_PREINIT_IN_PCI     0x1000000000ULL
+#define BRCMSTB_PCIE_PREINIT_IN_PCI     0x0ULL
 #define BRCMSTB_PCIE_PREINIT_IN_SIZE    21          /* 64 GiB */
+#define BRCMSTB_PCIE_PREINIT_MIP_BAR    1
+#define BRCMSTB_PCIE_PREINIT_MIP_CFG    0x000000fffffff01cULL   /* 4 KiB */
+#define BRCMSTB_PCIE_PREINIT_MIP_REMAP  0x0000001000130001ULL
 
 static void brcmstb_pcie_preinit(BrcmstbPCIeHostState *s)
 {
@@ -1032,6 +1042,14 @@ static void brcmstb_pcie_preinit(BrcmstbPCIeHostState *s)
                       BRCMSTB_PCIE_PREINIT_IN_SIZE;
     s->reg[bar / 4 + 1] = BRCMSTB_PCIE_PREINIT_IN_PCI >> 32;
     s->reg[remap / 4] = R_MISC_UBUS_BAR_CONFIG_REMAP_ACCESS_EN_MASK;
+    s->reg[remap / 4 + 1] = 0;
+
+    bar = brcmstb_pcie_in_bar(BRCMSTB_PCIE_PREINIT_MIP_BAR);
+    remap = brcmstb_pcie_in_remap(BRCMSTB_PCIE_PREINIT_MIP_BAR);
+    s->reg[bar / 4] = (uint32_t)BRCMSTB_PCIE_PREINIT_MIP_CFG;
+    s->reg[bar / 4 + 1] = BRCMSTB_PCIE_PREINIT_MIP_CFG >> 32;
+    s->reg[remap / 4] = (uint32_t)BRCMSTB_PCIE_PREINIT_MIP_REMAP;
+    s->reg[remap / 4 + 1] = BRCMSTB_PCIE_PREINIT_MIP_REMAP >> 32;
 
     /*
      * The root port: bus 1 behind it, PCI 0x8000_0000 to 0xbfff_ffff

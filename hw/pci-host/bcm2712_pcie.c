@@ -60,6 +60,20 @@
 #define FW_WIN0_LIMIT_HI            0x1fu
 #define SELF_WINDOW_SIZE            0x410000ULL
 
+/*
+ * Inbound windows as the firmware leaves them, from "msix-rp1 -d" on a Pi 5:
+ * the MIP's doorbell page, and RAM at PCI address 0 (Linux moves it to
+ * 64 GiB when it takes over the controller).
+ */
+#define MISC_RC_BAR1_CONFIG_LO      0x402c
+#define MISC_RC_BAR2_CONFIG_LO      0x4034
+#define MISC_UBUS_BAR1_REMAP        0x40ac
+#define MISC_UBUS_BAR2_REMAP        0x40b4
+#define FW_RC_BAR1_CONFIG           0x000000fffffff01cULL
+#define FW_UBUS_BAR1_REMAP          0x0000001000130001ULL
+#define FW_RC_BAR2_CONFIG           0x0000000000000015ULL
+#define FW_UBUS_BAR2_REMAP          0x0000000000000001ULL
+
 static PCIDevice *bcm2712_pcie_root_port(BCM2712PCIeHostState *s)
 {
     return pci_find_device(PCI_HOST_BRIDGE(s)->bus, 0, PCI_DEVFN(0, 0));
@@ -83,6 +97,8 @@ static bool bcm2712_pcie_is_window_reg(hwaddr addr)
 /* Base and limit are in MiB: 12 bits in BASE_LIMIT, the bits above in BASE_HI/LIMIT_HI */
 static void bcm2712_pcie_update_windows(BCM2712PCIeHostState *s)
 {
+    bool fw_layout;
+
     memory_region_transaction_begin();
     for (int w = 0; w < BCM2712_PCIE_OUT_WINS; w++) {
         MemoryRegion *mr = &s->mmio_win[w];
@@ -107,6 +123,16 @@ static void bcm2712_pcie_update_windows(BCM2712PCIeHostState *s)
             memory_region_set_address(mr, cpu - BCM2712_PCIE_OUTBOUND_BASE);
         }
     }
+    /*
+     * The inbound side is not programmable here; it follows the outbound
+     * layout instead. While window 0 still starts at the firmware's PCI
+     * 0x8000_0000, a bus master finds RAM at PCI 0 as well (what QNX's
+     * 32-bit USB DMA relies on). Once Linux has moved RP1 to PCI 0, that
+     * address is RP1's own BARs and RAM is at 64 GiB only.
+     */
+    fw_layout = s->reg[MISC_WIN_LO(0) / 4] != 0;
+    memory_region_set_enabled(&s->dma_ram_fw, fw_layout);
+    memory_region_set_enabled(&s->dma_self, !fw_layout);
     memory_region_transaction_commit();
 }
 
@@ -183,6 +209,14 @@ static void bcm2712_pcie_reset(DeviceState *dev)
     s->reg[MISC_WIN_BASE_LIMIT(0) / 4] = FW_WIN0_BASE_LIMIT;
     s->reg[MISC_WIN_BASE_HI(0) / 4] = FW_WIN0_BASE_HI;
     s->reg[MISC_WIN_LIMIT_HI(0) / 4] = FW_WIN0_LIMIT_HI;
+    s->reg[MISC_RC_BAR1_CONFIG_LO / 4] = (uint32_t)FW_RC_BAR1_CONFIG;
+    s->reg[MISC_RC_BAR1_CONFIG_LO / 4 + 1] = FW_RC_BAR1_CONFIG >> 32;
+    s->reg[MISC_UBUS_BAR1_REMAP / 4] = (uint32_t)FW_UBUS_BAR1_REMAP;
+    s->reg[MISC_UBUS_BAR1_REMAP / 4 + 1] = FW_UBUS_BAR1_REMAP >> 32;
+    s->reg[MISC_RC_BAR2_CONFIG_LO / 4] = (uint32_t)FW_RC_BAR2_CONFIG;
+    s->reg[MISC_RC_BAR2_CONFIG_LO / 4 + 1] = FW_RC_BAR2_CONFIG >> 32;
+    s->reg[MISC_UBUS_BAR2_REMAP / 4] = (uint32_t)FW_UBUS_BAR2_REMAP;
+    s->reg[MISC_UBUS_BAR2_REMAP / 4 + 1] = FW_UBUS_BAR2_REMAP >> 32;
     bcm2712_pcie_update_windows(s);
 }
 
@@ -250,6 +284,9 @@ static void bcm2712_pcie_realize(DeviceState *dev, Error **errp)
     memory_region_init_alias(&s->dma_ram, OBJECT(s), "bcm2712-pcie-dma-ram",
                              s->cpu_mem, 0, BCM2712_PCIE_DMA_RAM_SIZE);
     memory_region_add_subregion(&s->dma_root, BCM2712_PCIE_DMA_RAM_BASE, &s->dma_ram);
+    memory_region_init_alias(&s->dma_ram_fw, OBJECT(s), "bcm2712-pcie-dma-ram-fw",
+                             s->cpu_mem, 0, BCM2712_PCIE_DMA_RAM_SIZE);
+    memory_region_add_subregion(&s->dma_root, 0, &s->dma_ram_fw);
     memory_region_init_alias(&s->dma_self, OBJECT(s), "bcm2712-pcie-dma-self",
                              s->cpu_mem, s->self_base, SELF_WINDOW_SIZE);
     memory_region_add_subregion(&s->dma_root, 0, &s->dma_self);

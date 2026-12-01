@@ -283,6 +283,14 @@ struct XHCIEPContext {
     uint32_t state;
     uint32_t kick_active;
 
+    /*
+     * A control transfer queued a stage at a time: the setup packet that
+     * was taken, and whether its request has been carried out yet
+     */
+    uint64_t ctl_setup;
+    bool ctl_setup_valid;
+    bool ctl_done;
+
     /* streams */
     unsigned int max_pstreams;
     bool         lsa;
@@ -746,6 +754,7 @@ static int xhci_ring_chain_length(XHCIState *xhci, const XHCIRing *ring)
     bool ccs = ring->ccs;
     /* hack to bundle together the two/three TDs that make a setup transfer */
     bool control_td_set = 0;
+    bool chained = 0;
     uint32_t link_cnt = 0;
 
     do {
@@ -761,6 +770,15 @@ static int xhci_ring_chain_length(XHCIState *xhci, const XHCIRing *ring)
         le32_to_cpus(&trb.control);
 
         if ((trb.control & TRB_C) != ccs) {
+            /*
+             * The stages of a control transfer are TDs of their own, and a
+             * driver may queue them one doorbell at a time (QNX does: it
+             * waits for the setup stage's event). What is there so far is
+             * then all there is to run.
+             */
+            if (control_td_set && length > 0 && !chained) {
+                return length;
+            }
             return -length;
         }
 
@@ -785,6 +803,7 @@ static int xhci_ring_chain_length(XHCIState *xhci, const XHCIRing *ring)
         } else if (type == TR_STATUS) {
             control_td_set = 0;
         }
+        chained = trb.control & TRB_TR_CH;
 
         if (!control_td_set && !(trb.control & TRB_TR_CH)) {
             return length;
@@ -1694,44 +1713,88 @@ static int xhci_try_complete_packet(XHCITransfer *xfer)
     return 0;
 }
 
+/* A stage with nothing to do on the bus: it only has its event to give */
+static void xhci_ctl_stage_done(XHCITransfer *xfer)
+{
+    xfer->running_async = 0;
+    xfer->running_retry = 0;
+    xfer->complete = 1;
+    xfer->status = CC_SUCCESS;
+    xfer->packet.actual_length = 0;
+    xhci_xfer_report(xfer);
+}
+
 static int xhci_fire_ctl_transfer(XHCIState *xhci, XHCITransfer *xfer)
 {
-    XHCITRB *trb_setup, *trb_status;
+    XHCIEPContext *epctx = xfer->epctx;
+    XHCITRB *trb_setup = NULL, *trb_status = NULL;
+    bool has_data = false;
     uint8_t bmRequestType;
-
-    trb_setup = &xfer->trbs[0];
-    trb_status = &xfer->trbs[xfer->trb_count-1];
 
     trace_usb_xhci_xfer_start(xfer, xfer->epctx->slotid,
                               xfer->epctx->epid, xfer->streamid);
 
-    /* at most one Event Data TRB allowed after STATUS */
-    if (TRB_TYPE(*trb_status) == TR_EVDATA && xfer->trb_count > 2) {
-        trb_status--;
+    /*
+     * The TD is a whole control transfer (setup, data, status: what Linux
+     * queues, and all this model took before), or some of its stages, with
+     * the others in TDs that follow.
+     */
+    for (int i = 0; i < xfer->trb_count; i++) {
+        switch (TRB_TYPE(xfer->trbs[i])) {
+        case TR_SETUP:
+            trb_setup = &xfer->trbs[i];
+            break;
+        case TR_DATA:
+        case TR_NORMAL:
+            has_data = true;
+            break;
+        case TR_STATUS:
+            trb_status = &xfer->trbs[i];
+            break;
+        default:
+            break;
+        }
     }
 
-    /* do some sanity checks */
-    if (TRB_TYPE(*trb_setup) != TR_SETUP) {
-        DPRINTF("xhci: ep0 first TD not SETUP: %d\n",
-                TRB_TYPE(*trb_setup));
-        return -1;
-    }
-    if (TRB_TYPE(*trb_status) != TR_STATUS) {
-        DPRINTF("xhci: ep0 last TD not STATUS: %d\n",
-                TRB_TYPE(*trb_status));
-        return -1;
-    }
-    if (!(trb_setup->control & TRB_TR_IDT)) {
-        DPRINTF("xhci: Setup TRB doesn't have IDT set\n");
-        return -1;
-    }
-    if ((trb_setup->status & 0x1ffff) != 8) {
-        DPRINTF("xhci: Setup TRB has bad length (%d)\n",
-                (trb_setup->status & 0x1ffff));
+    if (trb_setup) {
+        if (trb_setup != &xfer->trbs[0]) {
+            DPRINTF("xhci: ep0 SETUP is not first in its TD\n");
+            return -1;
+        }
+        if (!(trb_setup->control & TRB_TR_IDT)) {
+            DPRINTF("xhci: Setup TRB doesn't have IDT set\n");
+            return -1;
+        }
+        if ((trb_setup->status & 0x1ffff) != 8) {
+            DPRINTF("xhci: Setup TRB has bad length (%d)\n",
+                    (trb_setup->status & 0x1ffff));
+            return -1;
+        }
+        epctx->ctl_setup = trb_setup->parameter;
+        epctx->ctl_setup_valid = true;
+        epctx->ctl_done = false;
+    } else if (!epctx->ctl_setup_valid) {
+        DPRINTF("xhci: ep0 stage without a SETUP before it\n");
         return -1;
     }
 
-    bmRequestType = trb_setup->parameter;
+    if (!has_data && !trb_status) {
+        /* The setup stage alone: the request waits for what follows */
+        xhci_ctl_stage_done(xfer);
+        return 0;
+    }
+    if (epctx->ctl_done) {
+        /* The status stage of a request its data stage carried out */
+        epctx->ctl_setup_valid = false;
+        xhci_ctl_stage_done(xfer);
+        return 0;
+    }
+
+    /*
+     * Carry the request out, with this TD's data TRBs if it has any. The
+     * USB core does setup, data and status in one go.
+     */
+    bmRequestType = epctx->ctl_setup;
 
     xfer->in_xfer = bmRequestType & USB_DIR_IN;
     xfer->iso_xfer = false;
@@ -1740,7 +1803,12 @@ static int xhci_fire_ctl_transfer(XHCIState *xhci, XHCITransfer *xfer)
     if (xhci_setup_packet(xfer) < 0) {
         return -1;
     }
-    xfer->packet.parameter = trb_setup->parameter;
+    xfer->packet.parameter = epctx->ctl_setup;
+    if (trb_status) {
+        epctx->ctl_setup_valid = false;
+    } else {
+        epctx->ctl_done = true;
+    }
 
     usb_handle_packet(xfer->packet.ep->dev, &xfer->packet);
     xhci_try_complete_packet(xfer);
@@ -3011,6 +3079,12 @@ static void xhci_oper_write(void *ptr, hwaddr reg,
         } else {
             dma_addr_t base = xhci_addr64(xhci->crcr_low & ~0x3f, val);
             xhci_ring_init(xhci, &xhci->cmd_ring, base);
+            /*
+             * The ring's cycle state is the driver's to choose (CRCR.RCS).
+             * Linux starts with 1, which is all this model assumed; QNX
+             * starts with 0, and its first command was never seen.
+             */
+            xhci->cmd_ring.ccs = !!(xhci->crcr_low & CRCR_RCS);
         }
         xhci->crcr_low &= ~(CRCR_CA | CRCR_CS);
         break;

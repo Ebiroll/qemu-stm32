@@ -41,6 +41,7 @@ struct BCM2712PCIeHostState {
     MemoryRegion mmio_win[BCM2712_PCIE_OUT_WINS];
     MemoryRegion dma_root;
     MemoryRegion dma_ram;
+    MemoryRegion dma_ram_fw;    /* RAM at PCI 0, as the firmware leaves it */
     MemoryRegion dma_self;
     MemoryRegion dma_mip;
     AddressSpace dma_as;
