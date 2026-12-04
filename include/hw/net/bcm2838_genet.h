@@ -55,6 +55,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2838GenetState, BCM2838_GENET)
 #define BCM2838_GENET_TDMA_RINGS        BCM2838_GENET_TDMA_REG(rings)
 #define BCM2838_GENET_TDMA_RING_CFG     BCM2838_GENET_TDMA_REG(ring_cfg)
 #define BCM2838_GENET_TDMA_CTRL         BCM2838_GENET_TDMA_REG(ctrl)
+#define BCM2838_GENET_TDMA_STATUS       BCM2838_GENET_TDMA_REG(status)
 
 #define BCM2838_GENET_RDMA_REGS         offsetof(BCM2838GenetRegs, rdma)
 #define BCM2838_GENET_RDMA_REG(reg)     (BCM2838_GENET_RDMA_REGS \
@@ -62,6 +63,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2838GenetState, BCM2838_GENET)
 #define BCM2838_GENET_RDMA_RINGS        BCM2838_GENET_RDMA_REG(rings)
 #define BCM2838_GENET_RDMA_RING_CFG     BCM2838_GENET_RDMA_REG(ring_cfg)
 #define BCM2838_GENET_RDMA_CTRL         BCM2838_GENET_RDMA_REG(ctrl)
+#define BCM2838_GENET_RDMA_STATUS       BCM2838_GENET_RDMA_REG(status)
 
 #define BCM2838_GENET_TRING_REG(reg)    offsetof(BCM2838GenetTdmaRing, reg)
 #define BCM2838_GENET_TRING_WRITE_PTR BCM2838_GENET_TRING_REG(write_ptr)
@@ -307,8 +309,7 @@ typedef struct {
 } BCM2838GenetRegsTdma;
 
 typedef struct {
-    uint8_t flt[BCM2838_GENET_HFB_FILTER_CNT * BCM2838_GENET_HFB_FILTER_SIZE
-        * sizeof(uint32_t)];
+    uint32_t flt[BCM2838_GENET_HFB_FILTER_CNT * BCM2838_GENET_HFB_FILTER_SIZE];
     uint32_t reserved_0x6000[1792];
     uint32_t ctrl;
     uint32_t flt_enable[2];
@@ -389,9 +390,7 @@ typedef struct {
 } BCM2838GenetPhyShdRegs;
 
 typedef struct {
-    uint16_t auxctl;
-    uint16_t reserved_1_6[BCM2838_GENET_PHY_AUX_CTL_REGS_SIZE - 2];
-    uint16_t misc;
+    uint16_t regs[BCM2838_GENET_PHY_AUX_CTL_REGS_SIZE];
 } BCM2838GenetPhyAuxShdRegs;
 
 typedef struct {
@@ -410,9 +409,25 @@ struct BCM2838GenetState {
     MemoryRegion regs_mr;
     AddressSpace dma_as;
 
-    BCM2838GenetRegs regs;
-    BCM2838GenetPhyRegs phy_regs;
-    BCM2838GenetPhyShdRegs phy_shd_regs;
+    /*
+     * The register blocks are named structs that contain nothing but
+     * uint32_t (MAC) or uint16_t (PHY) fields. Overlay each with an array
+     * of the same element type so that the whole block can be migrated
+     * with a single VMSTATE_UINT32_ARRAY()/VMSTATE_UINT16_ARRAY().
+     */
+    union {
+        BCM2838GenetRegs regs;
+        uint32_t regs_u32[sizeof(BCM2838GenetRegs) / sizeof(uint32_t)];
+    };
+    union {
+        BCM2838GenetPhyRegs phy_regs;
+        uint16_t phy_regs_u16[sizeof(BCM2838GenetPhyRegs) / sizeof(uint16_t)];
+    };
+    union {
+        BCM2838GenetPhyShdRegs phy_shd_regs;
+        uint16_t phy_shd_regs_u16[sizeof(BCM2838GenetPhyShdRegs)
+                                  / sizeof(uint16_t)];
+    };
     BCM2838GenetPhyAuxShdRegs phy_aux_ctl_shd_regs;
     BCM2838GenetPhyExpShdRegs phy_exp_shd_regs;
 
@@ -422,5 +437,19 @@ struct BCM2838GenetState {
     uint8_t tx_packet[MAX_FRAME_SIZE];
     uint8_t rx_packet[MAX_FRAME_SIZE];
 };
+
+/*
+ * Every field of BCM2838GenetRegs is a uint32_t and the MMIO ops only allow
+ * naturally aligned 4-byte accesses, so a register can be accessed as a
+ * host-order uint32_t at its byte offset; the memory API takes care of the
+ * guest/host byte order difference.
+ */
+static inline uint32_t *bcm2838_genet_reg(BCM2838GenetState *s, hwaddr offset)
+{
+    QEMU_BUILD_BUG_ON(sizeof(BCM2838GenetRegs) % sizeof(uint32_t) != 0);
+    assert(offset % sizeof(uint32_t) == 0);
+
+    return (uint32_t *)((uint8_t *)&s->regs + offset);
+}
 
 #endif /* BCM2838_GENET_H */

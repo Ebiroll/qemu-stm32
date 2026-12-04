@@ -16,8 +16,11 @@
 #include "net/checksum.h"
 #include "sysemu/dma.h"
 #include "hw/registerfields.h"
+#include "migration/vmstate.h"
 #include "hw/net/bcm2838_genet.h"
 #include "trace.h"
+
+static void bcm2838_genet_phy_update_link(BCM2838GenetState *s);
 
 /* GENET layouts */
 REG32(GENET_SYS_REV_CTRL,              0)
@@ -128,6 +131,8 @@ REG32(GENET_DMA_STATUS,                     0)
 FIELD(GENET_DMA_STATUS, DISABLED,           0, 1)
 FIELD(GENET_DMA_STATUS, DESC_RAM_INIT_BUSY, 1, 1)
 FIELD(GENET_DMA_STATUS, RSVD_2_31,          2, 30)
+
+#define GENET_DMA_ENABLE_MASK ((1U << 18) - 1)
 
 REG32(GENET_RDMA_LENGTH_STATUS,             0)
 FIELD(GENET_RDMA_LENGTH_STATUS, OVERRUN,    0, 1)
@@ -286,21 +291,25 @@ static void bcm2838_genet_phy_aux_ctl_write(BCM2838GenetState *s,
     uint16_t reg_data = FIELD_EX16(value, GENET_PHY_AUX_CTRL_0, REG_DATA);
     uint16_t reg_data12 = FIELD_EX16(value, GENET_PHY_AUX_CTRL_1, REG_DATA);
 
-    uint16_t *phy_aux_ctl_shd_reg_id = (uint16_t *)&s->phy_aux_ctl_shd_regs + reg_id;
-    uint16_t *phy_aux_ctl_shd_reg_id_mask = (uint16_t *)&s->phy_aux_ctl_shd_regs + reg_id_mask;
+    uint16_t *phy_aux_ctl_shd_reg_id =
+        &s->phy_aux_ctl_shd_regs.regs[reg_id];
+    uint16_t *phy_aux_ctl_shd_reg_id_mask =
+        &s->phy_aux_ctl_shd_regs.regs[reg_id_mask];
 
     if (reg_id_mask == BCM2838_GENET_PHY_AUX_CTL_MISC) {
         if (reg_id == BCM2838_GENET_PHY_AUX_CTL_MISC) {
             if (misc_wren == 0) {
                 /* write for subsequent read (8-bit from AUX_CTL_MISC) */
-                FIELD_DP16(value, GENET_PHY_AUX_CTRL_0, REG_DATA, *phy_aux_ctl_shd_reg_id);
+                FIELD_DP16(value, GENET_PHY_AUX_CTRL_0, REG_DATA,
+                          *phy_aux_ctl_shd_reg_id);
             } else {
-                /* write 8 bits to AUX_CTL_MISC */
+                /* write the 8-bit REG_DATA field to AUX_CTL_MISC */
                 *phy_aux_ctl_shd_reg_id_mask = reg_data;
             }
         } else {
             /* write for subsequent read (12-bit) */
-            FIELD_DP16(value, GENET_PHY_AUX_CTRL_1, REG_DATA, *phy_aux_ctl_shd_reg_id);
+            FIELD_DP16(value, GENET_PHY_AUX_CTRL_1, REG_DATA,
+                      *phy_aux_ctl_shd_reg_id);
         }
     } else {
         /* write 12 bits */
@@ -331,13 +340,17 @@ static void bcm2838_genet_phy_shadow_write(BCM2838GenetState *s,
 static void bcm2838_genet_phy_exp_shadow_write(BCM2838GenetState *s,
                                                uint16_t value)
 {
-    /* TODO Stub implementation without side effect,
-            just storing registers values */
+    /*
+     * TODO Stub implementation without side effect,
+     * just storing registers values
+     */
     uint16_t reg_id = FIELD_EX16(s->phy_regs.exp_ctrl,
                                  GENET_PHY_EXP_SEL, REG_ID);
     uint16_t block_id = FIELD_EX16(s->phy_regs.exp_ctrl,
                                    GENET_PHY_EXP_SEL, BLOCK_ID);
 
+    assert(block_id < ARRAY_SIZE(s->phy_exp_shd_regs.regs));
+    assert(reg_id < ARRAY_SIZE(s->phy_exp_shd_regs.regs[0]));
     s->phy_exp_shd_regs.regs[block_id][reg_id] = value;
 }
 
@@ -348,6 +361,8 @@ static uint16_t bcm2838_genet_phy_exp_shadow_read(BCM2838GenetState *s)
     uint16_t block_id = FIELD_EX16(s->phy_regs.exp_ctrl,
                                    GENET_PHY_EXP_SEL, BLOCK_ID);
 
+    assert(block_id < ARRAY_SIZE(s->phy_exp_shd_regs.regs));
+    assert(reg_id < ARRAY_SIZE(s->phy_exp_shd_regs.regs[0]));
     return s->phy_exp_shd_regs.regs[block_id][reg_id];
 }
 
@@ -383,10 +398,15 @@ static uint64_t bcm2838_genet_mdio_cmd(BCM2838GenetState *s, uint64_t cmd)
                 if (phy_reg_id == BCM2838_GENET_PHY_BMCR) {
                     /* Initiate auto-negotiation once it has been restarted */
                     if (anrestart == 1) {
-                        FIELD_DP16(phy_reg_data, GENET_PHY_BMCR, ANRESTART, 0);
+                        phy_reg_data = FIELD_DP16(phy_reg_data,
+                                                  GENET_PHY_BMCR,
+                                                  ANRESTART, 0);
                     }
                 }
                 *phy_reg = phy_reg_data;
+                if (phy_reg_id == BCM2838_GENET_PHY_BMCR && anrestart == 1) {
+                    bcm2838_genet_phy_update_link(s);
+                }
             }
         }
     }
@@ -394,22 +414,32 @@ static uint64_t bcm2838_genet_mdio_cmd(BCM2838GenetState *s, uint64_t cmd)
     return cmd;
 }
 
+/* Assemble a 64-bit value from its high and low 32-bit register halves */
+static uint64_t bcm2838_genet_make_u64(uint32_t hi, uint32_t lo)
+{
+    return ((uint64_t)hi << 32) | lo;
+}
+
 static void bcm2838_genet_xmit_packet(NetClientState *s, void *packet,
                                       size_t size)
 {
     uint8_t *buf = packet + sizeof(BCM2838GenetXmitStatus);
-    size_t len = size;
-    uint16_t len_type = 0;
+    size_t len;
+    uint16_t len_type;
 
-    len -= sizeof(BCM2838GenetXmitStatus);
+    /* We need the status block and a whole Ethernet header (len/type at 12) */
+    if (size < sizeof(BCM2838GenetXmitStatus) + ETH_HLEN) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: TX frame too short (%zu bytes)\n", __func__, size);
+        return;
+    }
+
+    len = size - sizeof(BCM2838GenetXmitStatus);
     net_checksum_calculate(buf, len, CSUM_ALL);
 
-    memcpy(&len_type, &buf[12], sizeof(len_type));
-    len_type = ntohs(len_type);
+    len_type = lduw_be_p(buf + 12);
     if (len_type < MAX_PAYLOAD_SIZE) {
-        len_type = len;
-        len_type = htons(len_type);
-        memcpy(&buf[12], &len_type, sizeof(len_type));
+        stw_be_p(buf + 12, len);
     }
 
     qemu_send_packet(s, buf, len);
@@ -419,14 +449,13 @@ static uint64_t bcm2838_genet_tx(BCM2838GenetState *s, unsigned int ring_index,
                                  uint32_t prod_index,
                                  uint32_t cons_index)
 {
-    const unsigned int DESC_SIZE_WORDS
+    BCM2838GenetTdmaRing *ring = &s->regs.tdma.rings[ring_index];
+    const unsigned int desc_size_words
         = sizeof(BCM2838GenetTdmaDesc) / sizeof(uint32_t);
-    const uint64_t RING_START_ADDR
-        = ((uint64_t)s->regs.tdma.rings[ring_index].start_addr_hi << 32)
-            + s->regs.tdma.rings[ring_index].start_addr;
-    const uint64_t RING_END_ADDR
-        = ((uint64_t)s->regs.tdma.rings[ring_index].end_addr_hi << 32)
-            + s->regs.tdma.rings[ring_index].end_addr;
+    const uint64_t ring_start_addr
+        = bcm2838_genet_make_u64(ring->start_addr_hi, ring->start_addr);
+    const uint64_t ring_end_addr
+        = bcm2838_genet_make_u64(ring->end_addr_hi, ring->end_addr);
 
     hwaddr data_addr;
     uint64_t desc_index;
@@ -434,9 +463,8 @@ static uint64_t bcm2838_genet_tx(BCM2838GenetState *s, unsigned int ring_index,
     uint32_t buflength = 0;
     uint64_t num_descs = 0;
     uint64_t read_ptr
-        = ((uint64_t)s->regs.tdma.rings[ring_index].read_ptr_hi << 32)
-            + s->regs.tdma.rings[ring_index].read_ptr;
-    off_t packet_off = 0;
+        = bcm2838_genet_make_u64(ring->read_ptr_hi, ring->read_ptr);
+    size_t packet_off = 0;
 
     uint32_t prod_index_fld = FIELD_EX32(prod_index,
                                          GENET_DMA_PROD_INDEX, INDEX);
@@ -444,7 +472,7 @@ static uint64_t bcm2838_genet_tx(BCM2838GenetState *s, unsigned int ring_index,
                                         GENET_DMA_CONS_INDEX, INDEX);
 
     while (cons_index_fld != prod_index_fld) {
-        desc_index = read_ptr / DESC_SIZE_WORDS;
+        desc_index = read_ptr / desc_size_words;
         if (desc_index >= BCM2838_GENET_DMA_DESC_CNT) {
             qemu_log_mask(
                 LOG_GUEST_ERROR,
@@ -453,8 +481,9 @@ static uint64_t bcm2838_genet_tx(BCM2838GenetState *s, unsigned int ring_index,
             break;
         }
         desc_status = s->regs.tdma.descs[desc_index].length_status;
-        data_addr = ((uint64_t)s->regs.tdma.descs[desc_index].address_hi << 32)
-            + s->regs.tdma.descs[desc_index].address_lo;
+        data_addr = bcm2838_genet_make_u64(
+            s->regs.tdma.descs[desc_index].address_hi,
+            s->regs.tdma.descs[desc_index].address_lo);
         trace_bcm2838_genet_tx(ring_index, desc_index, desc_status,
                                data_addr);
 
@@ -465,30 +494,44 @@ static uint64_t bcm2838_genet_tx(BCM2838GenetState *s, unsigned int ring_index,
         buflength = FIELD_EX32(desc_status,
                                GENET_RDMA_LENGTH_STATUS, BUFLENGTH);
 
-        /* TODO: Add address_space_read() return value check */
-        address_space_read(&s->dma_as, data_addr,
-                                        MEMTXATTRS_UNSPECIFIED,
-                                        s->tx_packet + packet_off,
-                                        buflength);
+        if (packet_off + buflength > sizeof(s->tx_packet)) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: TX frame too big (%zu + %u bytes, max %zu)\n",
+                          __func__, packet_off, buflength,
+                          sizeof(s->tx_packet));
+            break;
+        }
+
+        if (address_space_read(&s->dma_as, data_addr,
+                               MEMTXATTRS_UNSPECIFIED,
+                               s->tx_packet + packet_off,
+                               buflength) != MEMTX_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: failed to read TX buffer at 0x%" HWADDR_PRIx
+                          "\n", __func__, data_addr);
+            break;
+        }
         packet_off += buflength;
 
         if (FIELD_EX32(desc_status, GENET_RDMA_LENGTH_STATUS, EOP) != 0) {
             bcm2838_genet_xmit_packet(qemu_get_queue(s->nic), s->tx_packet,
-                                                     packet_off);
+                                      packet_off);
             packet_off = 0;
         }
 
         num_descs++;
-        cons_index_fld++;
+        /* The indexes count modulo 2^16 */
+        cons_index_fld = (cons_index_fld + 1)
+                         & R_GENET_DMA_CONS_INDEX_INDEX_MASK;
         s->regs.tdma.descs[desc_index].length_status =
             FIELD_DP32(s->regs.tdma.descs[desc_index].length_status,
                        GENET_RDMA_LENGTH_STATUS, OWN, 1);
-        read_ptr = read_ptr == RING_END_ADDR + 1 - DESC_SIZE_WORDS
-            ? RING_START_ADDR : read_ptr + DESC_SIZE_WORDS;
+        read_ptr = read_ptr == ring_end_addr + 1 - desc_size_words
+            ? ring_start_addr : read_ptr + desc_size_words;
     }
 
-    s->regs.tdma.rings[ring_index].read_ptr = read_ptr;
-    s->regs.tdma.rings[ring_index].read_ptr_hi = read_ptr >> 32;
+    ring->read_ptr = read_ptr;
+    ring->read_ptr_hi = read_ptr >> 32;
 
     return num_descs;
 }
@@ -499,17 +542,54 @@ static bool bcm2838_genet_tdma_ring_active(BCM2838GenetState *s,
     uint32_t ctrl_reg = s->regs.tdma.ctrl;
     uint32_t ring_cfg_reg = s->regs.tdma.ring_cfg;
     uint32_t ring_mask = 1 << ring_index;
-    bool dma_en = FIELD_EX32(ctrl_reg, GENET_DMA_CTRL, EN) != 0;
+    bool dma_en = FIELD_EX32(ctrl_reg, GENET_DMA_CTRL, EN);
     bool ring_en =
-        (FIELD_EX32(ring_cfg_reg, GENET_DMA_CTRL, EN) & ring_mask) != 0;
-    //bool ring_buf_en =
-    //    (FIELD_EX32(ctrl_reg, GENET_DMA_CTRL, RING_BUF_EN) & ring_mask) != 0;
-    // OLAS HAck... && ring_buf_en
-    bool active = dma_en && ring_en ;
+        FIELD_EX32(ring_cfg_reg, GENET_DMA_RING_CFG, EN) & ring_mask;
+    bool ring_buf_en =
+        FIELD_EX32(ctrl_reg, GENET_DMA_CTRL, RING_BUF_EN) & ring_mask;
+    bool active = dma_en && ring_en && ring_buf_en;
 
     trace_bcm2838_genet_tx_dma_ring_active(ring_index,
                                            active ? "active" : "halted");
     return active;
+}
+
+/* The guest wrote a ring's producer index: send what it has queued */
+static void bcm2838_genet_tdma_prod_index_write(BCM2838GenetState *s,
+                                                unsigned int ring_index,
+                                                uint32_t prod_index)
+{
+    BCM2838GenetTdmaRing *ring = &s->regs.tdma.rings[ring_index];
+    uint32_t cons_index = ring->cons_index;
+    uint32_t cons_index_fld = FIELD_EX32(cons_index,
+                                         GENET_DMA_CONS_INDEX, INDEX);
+    uint32_t prod_index_fld = FIELD_EX32(prod_index,
+                                         GENET_DMA_PROD_INDEX, INDEX);
+    uint64_t num_descs_tx;
+    uint32_t tx_intrs;
+
+    if (cons_index_fld == prod_index_fld) {
+        return;
+    }
+
+    trace_bcm2838_genet_tx_request(ring_index, prod_index_fld,
+                                   cons_index_fld);
+    num_descs_tx = bcm2838_genet_tx(s, ring_index, prod_index, cons_index);
+    if (num_descs_tx == 0) {
+        return;
+    }
+
+    ring->cons_index = FIELD_DP32(ring->cons_index, GENET_DMA_CONS_INDEX,
+                                  INDEX, cons_index + num_descs_tx);
+
+    if (ring_index == BCM2838_GENET_DMA_RING_DEFAULT) {
+        s->regs.intrl0.stat = FIELD_DP32(s->regs.intrl0.stat, GENET_INTRL_0,
+                                         TXDMA_MBDONE, 1);
+    } else {
+        tx_intrs = FIELD_EX32(s->regs.intrl1.stat, GENET_INTRL_1, TX_INTRS);
+        s->regs.intrl1.stat = FIELD_DP32(s->regs.intrl1.stat, GENET_INTRL_1,
+                                         TX_INTRS, tx_intrs | 1 << ring_index);
+    }
 }
 
 static bool bcm2838_genet_rdma_ring_active(BCM2838GenetState *s,
@@ -517,12 +597,11 @@ static bool bcm2838_genet_rdma_ring_active(BCM2838GenetState *s,
 {
     uint32_t ring_mask = 1 << ring_index;
 
-    bool dma_en = FIELD_EX32(s->regs.rdma.ctrl, GENET_DMA_CTRL, EN) != 0;
-    bool ring_en = (FIELD_EX32(s->regs.rdma.ring_cfg, GENET_DMA_RING_CFG, EN)
-                    & ring_mask) != 0;
-    bool ring_buf_en = (FIELD_EX32(s->regs.rdma.ctrl,
-                                   GENET_DMA_CTRL, RING_BUF_EN)
-                        & ring_mask) != 0;
+    bool dma_en = FIELD_EX32(s->regs.rdma.ctrl, GENET_DMA_CTRL, EN);
+    bool ring_en = FIELD_EX32(s->regs.rdma.ring_cfg, GENET_DMA_RING_CFG, EN)
+                   & ring_mask;
+    bool ring_buf_en = FIELD_EX32(s->regs.rdma.ctrl,
+                                  GENET_DMA_CTRL, RING_BUF_EN) & ring_mask;
     bool active = dma_en && ring_en && ring_buf_en;
 
     trace_bcm2838_genet_rx_dma_ring_active(ring_index,
@@ -535,17 +614,10 @@ static void bcm2838_genet_tdma(BCM2838GenetState *s, hwaddr offset,
                                uint64_t value)
 {
     hwaddr ring_offset;
-    uint64_t num_descs_tx;
     unsigned int ring_index;
-     uint32_t tx_intrs;
-    uint32_t cons_index;
     uint32_t prod_index = value;
     uint32_t ring_cfg = value;
     uint32_t dma_ctrl = value;
-
-    uint32_t cons_index_fld;
-    uint32_t prod_index_fld =
-        FIELD_EX32(prod_index, GENET_DMA_PROD_INDEX, INDEX);
 
     uint32_t exst_tdma_en =
         FIELD_EX32(s->regs.tdma.ctrl, GENET_DMA_CTRL, EN);
@@ -568,35 +640,8 @@ static void bcm2838_genet_tdma(BCM2838GenetState *s, hwaddr offset,
                 - ring_index * sizeof(BCM2838GenetTdmaRing);
             switch (ring_offset) {
             case BCM2838_GENET_TRING_PROD_INDEX:
-                cons_index = s->regs.tdma.rings[ring_index].cons_index;
-                cons_index_fld = FIELD_EX32(cons_index,
-                                            GENET_DMA_CONS_INDEX, INDEX);
-                if (cons_index_fld != prod_index_fld) {
-                    trace_bcm2838_genet_tx_request(ring_index,
-                                                   prod_index_fld,
-                                                   cons_index_fld);
-                    num_descs_tx = bcm2838_genet_tx(s, ring_index, prod_index,
-                                                    cons_index);
-                    if (num_descs_tx > 0) {
-                        s->regs.tdma.rings[ring_index].cons_index =
-                            FIELD_DP32(s->regs.tdma.rings[ring_index].cons_index,
-                                       GENET_DMA_CONS_INDEX, INDEX,
-                                       cons_index + num_descs_tx);
-
-                        if (ring_index == BCM2838_GENET_DMA_RING_DEFAULT) {
-                            s->regs.intrl0.stat =
-                                FIELD_DP32(s->regs.intrl0.stat, GENET_INTRL_0,
-                                           TXDMA_MBDONE, 1);
-                        } else {
-                            tx_intrs =  FIELD_EX32(s->regs.intrl1.stat,
-                                                   GENET_INTRL_1, TX_INTRS);
-                            s->regs.intrl1.stat =
-                                FIELD_DP32(s->regs.intrl1.stat,
-                                           GENET_INTRL_1, TX_INTRS,
-                                           tx_intrs | 1 << ring_index);
-                        }
-                    }
-                }
+                bcm2838_genet_tdma_prod_index_write(s, ring_index,
+                                                    prod_index);
                 break;
             default:
                 break;
@@ -609,10 +654,8 @@ static void bcm2838_genet_tdma(BCM2838GenetState *s, hwaddr offset,
         }
         break;
     case BCM2838_GENET_TDMA_CTRL:
+        s->regs.tdma.status = (~dma_ctrl) & GENET_DMA_ENABLE_MASK;
         if (exst_tdma_en != incm_tdma_en) {
-            s->regs.tdma.status = FIELD_DP32(s->regs.tdma.status,
-                                             GENET_DMA_STATUS,
-                                             DISABLED, !exst_tdma_en);
             trace_bcm2838_genet_tx_dma(incm_tdma_en == 1
                                        ? "enabled"
                                        : "disabled");
@@ -631,8 +674,8 @@ static uint64_t bcm2838_genet_read(void *opaque, hwaddr offset, unsigned size)
     uint64_t value = ~0;
     BCM2838GenetState *s = opaque;
 
-    if (offset + size < sizeof(s->regs)) {
-        memcpy(&value, (uint8_t *)&s->regs + offset, size);
+    if (offset + size <= sizeof(s->regs)) {
+        value = *bcm2838_genet_reg(s, offset);
     } else {
         qemu_log_mask(
             LOG_GUEST_ERROR,
@@ -653,92 +696,105 @@ static void bcm2838_genet_write(void *opaque, hwaddr offset, uint64_t value,
 
     trace_bcm2838_genet_write(size, offset, value);
 
-    if (offset + size < sizeof(s->regs)) {
-        switch (offset) {
-        case BCM2838_GENET_INTRL0_SET:
-            s->regs.intrl0.stat |= value;
-            break;
-        case BCM2838_GENET_INTRL0_CLEAR:
-            s->regs.intrl0.stat &= ~value;
-            break;
-        case BCM2838_GENET_INTRL0_MASK_SET:
-            s->regs.intrl0.mask_status |= value;
-            break;
-        case BCM2838_GENET_INTRL0_MASK_CLEAR:
-            s->regs.intrl0.mask_status &= ~value;
-            break;
-        case BCM2838_GENET_INTRL1_SET:
-            s->regs.intrl1.stat |= value;
-            break;
-        case BCM2838_GENET_INTRL1_CLEAR:
-            s->regs.intrl1.stat &= ~value;
-            break;
-        case BCM2838_GENET_INTRL1_MASK_SET:
-            s->regs.intrl1.mask_status |= value;
-            break;
-        case BCM2838_GENET_INTRL1_MASK_CLEAR:
-            s->regs.intrl1.mask_status &= ~value;
-            break;
-        case BCM2838_GENET_UMAC_CMD:
-            /* Complete SW reset as soon as it has been requested */
-            if (FIELD_EX32(value, GENET_UMAC_CMD, SW_RESET) == 1) {
-                device_cold_reset(DEVICE(s));
-                value = FIELD_DP32(value, GENET_UMAC_CMD, SW_RESET, 0);
-            }
-            break;
-        /*
-         * TODO: before changing MAC address we'd better inform QEMU
-         * network subsystem about freeing previously used one, but
-         * qemu_macaddr_set_free function isn't accessible for us (marked
-         * as static in net/net.c), see also https://lists.nongnu.org/
-         * archive/html/qemu-devel/2022-07/msg02123.html
-         */
-        case BCM2838_GENET_UMAC_MAC0:
-            mac->a[0] = FIELD_EX32(value, GENET_UMAC_MAC_0, ADDR_0);
-            mac->a[1] = FIELD_EX32(value, GENET_UMAC_MAC_0, ADDR_1);
-            mac->a[2] = FIELD_EX32(value, GENET_UMAC_MAC_0, ADDR_2);
-            mac->a[3] = FIELD_EX32(value, GENET_UMAC_MAC_0, ADDR_3);
-            qemu_macaddr_default_if_unset(mac);
-            qemu_format_nic_info_str(ncs, mac->a);
-            trace_bcm2838_genet_mac_address(ncs->info_str);
-            break;
-        case BCM2838_GENET_UMAC_MAC1:
-            mac->a[4] = FIELD_EX32(value, GENET_UMAC_MAC_1, ADDR_4);
-            mac->a[5] = FIELD_EX32(value, GENET_UMAC_MAC_1, ADDR_5);
-            qemu_macaddr_default_if_unset(mac);
-            qemu_format_nic_info_str(ncs, mac->a);
-            trace_bcm2838_genet_mac_address(ncs->info_str);
-            break;
-        case BCM2838_GENET_UMAC_MDIO_CMD:
-            value = bcm2838_genet_mdio_cmd(s, value);
-            s->regs.intrl0.stat = FIELD_DP32(s->regs.intrl0.stat,
-                                             GENET_INTRL_0, MDIO_DONE, 1);
-            break;
-        case BCM2838_GENET_TDMA_REGS
-            ... BCM2838_GENET_TDMA_REGS + sizeof(BCM2838GenetRegsTdma) - 1:
-            bcm2838_genet_tdma(s, offset, value);
-            break;
-        default:
-            break;
-        }
-
-        memcpy((uint8_t *)&s->regs + offset, &value, size);
-        bcm2838_genet_set_irq_default(s);
-        bcm2838_genet_set_irq_prio(s);
-    } else {
+    if (offset + size > sizeof(s->regs)) {
         qemu_log_mask(
             LOG_GUEST_ERROR,
             "%s: out-of-range access, %u bytes @ offset 0x%04" PRIx64 "\n",
             __func__, size, offset);
+        return;
     }
+
+    switch (offset) {
+    case BCM2838_GENET_INTRL0_SET:
+        s->regs.intrl0.stat |= value;
+        break;
+    case BCM2838_GENET_INTRL0_CLEAR:
+        s->regs.intrl0.stat &= ~value;
+        break;
+    case BCM2838_GENET_INTRL0_MASK_SET:
+        s->regs.intrl0.mask_status |= value;
+        break;
+    case BCM2838_GENET_INTRL0_MASK_CLEAR:
+        s->regs.intrl0.mask_status &= ~value;
+        break;
+    case BCM2838_GENET_INTRL1_SET:
+        s->regs.intrl1.stat |= value;
+        break;
+    case BCM2838_GENET_INTRL1_CLEAR:
+        s->regs.intrl1.stat &= ~value;
+        break;
+    case BCM2838_GENET_INTRL1_MASK_SET:
+        s->regs.intrl1.mask_status |= value;
+        break;
+    case BCM2838_GENET_INTRL1_MASK_CLEAR:
+        s->regs.intrl1.mask_status &= ~value;
+        break;
+    case BCM2838_GENET_UMAC_CMD:
+        /* Complete SW reset as soon as it has been requested */
+        if (FIELD_EX32(value, GENET_UMAC_CMD, SW_RESET) == 1) {
+            device_cold_reset(DEVICE(s));
+            value = FIELD_DP32(value, GENET_UMAC_CMD, SW_RESET, 0);
+        }
+        break;
+    /*
+     * TODO: before changing MAC address we'd better inform QEMU
+     * network subsystem about freeing previously used one, but
+     * qemu_macaddr_set_free function isn't accessible for us (marked
+     * as static in net/net.c), see also https://lists.nongnu.org/
+     * archive/html/qemu-devel/2022-07/msg02123.html
+     */
+    case BCM2838_GENET_UMAC_MAC0:
+        mac->a[0] = FIELD_EX32(value, GENET_UMAC_MAC_0, ADDR_0);
+        mac->a[1] = FIELD_EX32(value, GENET_UMAC_MAC_0, ADDR_1);
+        mac->a[2] = FIELD_EX32(value, GENET_UMAC_MAC_0, ADDR_2);
+        mac->a[3] = FIELD_EX32(value, GENET_UMAC_MAC_0, ADDR_3);
+        qemu_format_nic_info_str(ncs, mac->a);
+        trace_bcm2838_genet_mac_address(ncs->info_str);
+        break;
+    case BCM2838_GENET_UMAC_MAC1:
+        mac->a[4] = FIELD_EX32(value, GENET_UMAC_MAC_1, ADDR_4);
+        mac->a[5] = FIELD_EX32(value, GENET_UMAC_MAC_1, ADDR_5);
+        qemu_format_nic_info_str(ncs, mac->a);
+        trace_bcm2838_genet_mac_address(ncs->info_str);
+        break;
+    case BCM2838_GENET_RDMA_CTRL:
+        s->regs.rdma.status = (~value) & GENET_DMA_ENABLE_MASK;
+        break;
+    case BCM2838_GENET_UMAC_MDIO_CMD:
+        value = bcm2838_genet_mdio_cmd(s, value);
+        s->regs.intrl0.stat = FIELD_DP32(s->regs.intrl0.stat,
+                                         GENET_INTRL_0, MDIO_DONE, 1);
+        break;
+    case BCM2838_GENET_TDMA_REGS
+        ... BCM2838_GENET_TDMA_REGS + sizeof(BCM2838GenetRegsTdma) - 1:
+        bcm2838_genet_tdma(s, offset, value);
+        break;
+    default:
+        break;
+    }
+
+    *bcm2838_genet_reg(s, offset) = value;
+    if (offset == BCM2838_GENET_RDMA_CTRL &&
+        FIELD_EX32(value, GENET_DMA_CTRL, EN)) {
+        qemu_flush_queued_packets(ncs);
+    }
+    /* The guest gave descriptors back to an RX ring */
+    if (offset >= BCM2838_GENET_RDMA_RINGS &&
+        offset < BCM2838_GENET_RDMA_RINGS + sizeof(s->regs.rdma.rings) &&
+        (offset - BCM2838_GENET_RDMA_RINGS) % sizeof(BCM2838GenetRdmaRing)
+        == BCM2838_GENET_RRING_CONS_INDEX) {
+        qemu_flush_queued_packets(ncs);
+    }
+    bcm2838_genet_set_irq_default(s);
+    bcm2838_genet_set_irq_prio(s);
 }
 
 static const MemoryRegionOps bcm2838_genet_ops = {
     .read = bcm2838_genet_read,
     .write = bcm2838_genet_write,
-    .endianness = DEVICE_NATIVE_ENDIAN,
-    .impl = {.max_access_size = 4},
-    .valid = {.min_access_size = 4},
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = {.min_access_size = 4, .max_access_size = 4},
+    .valid = {.min_access_size = 4, .max_access_size = 4},
 };
 
 static int32_t bcm2838_genet_filter(BCM2838GenetState *s, const void *buf,
@@ -773,63 +829,99 @@ static bool is_packet_multicast(const uint8_t *buf, size_t size)
     return !!(buf[0] & 0x01);
 }
 
+/*
+ * Descriptors of an RX ring that the guest has handed back: the ring
+ * holds END - START + 1 of them, and PROD - CONS (modulo 2^16) are full.
+ */
+static unsigned bcm2838_genet_rdma_free_descs(BCM2838GenetRdmaRing *ring,
+                                              hwaddr start_index,
+                                              hwaddr end_index)
+{
+    uint16_t used = FIELD_EX32(ring->prod_index, GENET_DMA_PROD_INDEX, INDEX)
+                    - FIELD_EX32(ring->cons_index, GENET_DMA_CONS_INDEX, INDEX);
+
+    if (end_index < start_index || used > end_index - start_index) {
+        return 0;
+    }
+    return end_index - start_index + 1 - used;
+}
+
 static ssize_t bcm2838_genet_rdma(BCM2838GenetState *s, uint32_t ring_idx,
                                   const void *buf, size_t size)
 {
-    const size_t DESC_WORD_SIZE =
+    const size_t desc_word_size =
         sizeof(BCM2838GenetRdmaDesc) / sizeof(uint32_t);
 
     ssize_t len = 0;
     BCM2838GenetRegsRdma *rdma = &s->regs.rdma;
     BCM2838GenetRdmaRing *ring = &rdma->rings[ring_idx];
     hwaddr write_index =
-        (ring->write_ptr + ((hwaddr)ring->write_ptr_hi << 32)) / DESC_WORD_SIZE;
-    BCM2838GenetRdmaDesc *desc = &rdma->descs[write_index];
+        bcm2838_genet_make_u64(ring->write_ptr_hi, ring->write_ptr)
+        / desc_word_size;
+    BCM2838GenetRdmaDesc *desc;
 
-    const hwaddr START_INDEX =
-        (ring->start_addr + ((hwaddr)ring->start_addr_hi << 32))
-            / DESC_WORD_SIZE;
-    const hwaddr END_INDEX =
-        (ring->end_addr + ((hwaddr)ring->end_addr_hi << 32)) / DESC_WORD_SIZE;
+    const hwaddr start_index =
+        bcm2838_genet_make_u64(ring->start_addr_hi, ring->start_addr)
+        / desc_word_size;
+    const hwaddr end_index =
+        bcm2838_genet_make_u64(ring->end_addr_hi, ring->end_addr)
+        / desc_word_size;
 
     if (!bcm2838_genet_rdma_ring_active(s, ring_idx)) {
         return -1;
     }
+
+    if (write_index >= BCM2838_GENET_DMA_DESC_CNT) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: invalid RX descriptor index %" PRIu64
+                      " (exceeds %u)\n", __func__, (uint64_t)write_index,
+                      BCM2838_GENET_DMA_DESC_CNT - 1);
+        return -1;
+    }
+
+    /* A full ring: keep the frame queued until the guest frees some */
+    if (!bcm2838_genet_rdma_free_descs(ring, start_index, end_index)) {
+        return 0;
+    }
+
+    desc = &rdma->descs[write_index];
 
     desc->length_status = FIELD_DP32(desc->length_status,
                                      GENET_RDMA_LENGTH_STATUS, SOP, 1);
 
     while (len < size) {
         size_t l = size - len;
-        size_t buf_size = ring->ring_buf_size & 0xffff;
+        size_t buf_size = MIN(ring->ring_buf_size & 0xffff,
+                              sizeof(s->rx_packet));
         uint8_t *dma_buf = s->rx_packet;
         hwaddr dma_buf_addr =
-            desc->address_lo + ((hwaddr)desc->address_hi << 32);
+            bcm2838_genet_make_u64(desc->address_hi, desc->address_lo);
         MemTxResult mem_tx_result = MEMTX_OK;
-        uint8_t *frame_buf = dma_buf + sizeof(BCM2838GenetXmitStatus) + 2;
-        BCM2838GenetXmitStatus *xmit_status = (BCM2838GenetXmitStatus *)dma_buf;
-        struct iovec iov;
-        bool isip4, isip6;
-        size_t l3hdr_off, l4hdr_off, l5hdr_off;
-        eth_ip6_hdr_info ip6hdr_info;
-        eth_ip4_hdr_info ip4hdr_info;
-        eth_l4_hdr_info  l4hdr_info;
+        const size_t frame_off = sizeof(BCM2838GenetXmitStatus) + 2;
+        uint8_t *frame_buf = dma_buf + frame_off;
 
         bool crc_fwd = FIELD_EX32(s->regs.umac.cmd, GENET_UMAC_CMD, CRC_FWD);
+        const size_t crc_len = crc_fwd ? 4 : 0;
         size_t buflength;
         uint32_t prod_index;
 
-        if (l > ring->ring_buf_size) {
-            l = ring->ring_buf_size;
+        /*
+         * The buffer holds the status block, the 2 byte pad, the payload
+         * and (with CRC forwarding) the CRC. buf_size is at most
+         * MAX_FRAME_SIZE, so the BUFLENGTH computed below always fits
+         * its 12 bit field.
+         */
+        if (buf_size <= frame_off + crc_len) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: RX buffer size %zu too small\n",
+                          __func__, buf_size);
+            return -1;
+        }
+        if (l > buf_size - frame_off - crc_len) {
+            l = buf_size - frame_off - crc_len;
         }
 
         memcpy(frame_buf, buf + len, l);
-        iov.iov_base = frame_buf;
-        iov.iov_len = l;
-        eth_get_protocols(&iov, 1, 0,
-                          &isip4, &isip6,
-                          &l3hdr_off, &l4hdr_off, &l5hdr_off,
-                          &ip6hdr_info, &ip4hdr_info, &l4hdr_info);
 
         len += l;
 
@@ -837,10 +929,7 @@ static ssize_t bcm2838_genet_rdma(BCM2838GenetState *s, uint32_t ring_idx,
                                          GENET_RDMA_LENGTH_STATUS,
                                          EOP, !!(len >= size));
 
-        buflength = l + sizeof(BCM2838GenetXmitStatus) + 2;
-        if (crc_fwd) {
-            buflength += 4;
-        }
+        buflength = frame_off + l + crc_len;
 
         desc->length_status = FIELD_DP32(desc->length_status,
                                          GENET_RDMA_LENGTH_STATUS,
@@ -855,11 +944,13 @@ static ssize_t bcm2838_genet_rdma(BCM2838GenetState *s, uint32_t ring_idx,
                                          MULTICAST,
                                          !!is_packet_multicast(frame_buf, l));
 
-        xmit_status->rx_csum = 0;
-        if (isip4) {
-            xmit_status->rx_csum = ip4hdr_info.ip4_hdr.ip_sum;
-        }
-        xmit_status->length_status = desc->length_status;
+        /*
+         * We don't implement the hardware's partial RX checksum: report 0 and
+         * rely on the guest verifying checksums in software.
+         */
+        stl_le_p(dma_buf + offsetof(BCM2838GenetXmitStatus, rx_csum), 0);
+        stl_le_p(dma_buf + offsetof(BCM2838GenetXmitStatus, length_status),
+                 desc->length_status);
 
         mem_tx_result = address_space_write(&s->dma_as, dma_buf_addr,
                                             MEMTXATTRS_UNSPECIFIED,
@@ -879,12 +970,27 @@ static ssize_t bcm2838_genet_rdma(BCM2838GenetState *s, uint32_t ring_idx,
         ring->prod_index = FIELD_DP32(ring->prod_index,
                                       GENET_DMA_PROD_INDEX,
                                       INDEX, ++prod_index);
-        if (++write_index > END_INDEX) {
-            write_index = START_INDEX;
+        if (++write_index > end_index) {
+            write_index = start_index;
+        }
+        if (write_index >= BCM2838_GENET_DMA_DESC_CNT) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: invalid RX descriptor index %" PRIu64
+                          " (exceeds %u)\n", __func__, (uint64_t)write_index,
+                          BCM2838_GENET_DMA_DESC_CNT - 1);
+            break;
         }
         desc = &rdma->descs[write_index];
-        ring->write_ptr = write_index * DESC_WORD_SIZE;
-        ring->write_ptr_hi = ((hwaddr)write_index * DESC_WORD_SIZE) >> 32;
+        ring->write_ptr = write_index * desc_word_size;
+        ring->write_ptr_hi = ((hwaddr)write_index * desc_word_size) >> 32;
+
+        if (len < size &&
+            !bcm2838_genet_rdma_free_descs(ring, start_index, end_index)) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: RX ring %u full inside a frame\n",
+                          __func__, ring_idx);
+            break;
+        }
     }
 
     if (ring_idx == BCM2838_GENET_DMA_RING_DEFAULT) {
@@ -917,6 +1023,15 @@ static ssize_t bcm2838_genet_receive(NetClientState *nc, const uint8_t *buf,
             ring_index = bcm2838_genet_filter2ring(s, filter_index);
         } else {
             ring_index = BCM2838_GENET_DMA_RING_CNT - 1;
+            if (!bcm2838_genet_rdma_ring_active(s, ring_index)) {
+                for (ring_index = 0;
+                     ring_index < BCM2838_GENET_DMA_RING_CNT - 1;
+                     ring_index++) {
+                    if (bcm2838_genet_rdma_ring_active(s, ring_index)) {
+                        break;
+                    }
+                }
+            }
         }
 
         if (size <= MAX_PACKET_SIZE) {
@@ -932,9 +1047,9 @@ static ssize_t bcm2838_genet_receive(NetClientState *nc, const uint8_t *buf,
 
 static void bcm2838_genet_phy_update_link(BCM2838GenetState *s)
 {
-    bool qemu_link_down = qemu_get_queue(s->nic)->link_down != 0;
+    bool qemu_link_down = qemu_get_queue(s->nic)->link_down;
 
-    bool lstatus = FIELD_EX32(s->phy_regs.bmsr, GENET_PHY_BMSR, LSTATUS) != 0;
+    bool lstatus = FIELD_EX32(s->phy_regs.bmsr, GENET_PHY_BMSR, LSTATUS);
 
     if (qemu_link_down && lstatus) {
         trace_bcm2838_genet_phy_update_link("down");
@@ -1036,7 +1151,7 @@ static void bcm2838_genet_phy_reset(BCM2838GenetState *s)
     s->phy_shd_regs.scr3 = 0x001F;
     s->phy_shd_regs.apd = 0x0001;
 
-    s->phy_aux_ctl_shd_regs.misc = 0x1E;
+    s->phy_aux_ctl_shd_regs.regs[BCM2838_GENET_PHY_AUX_CTL_MISC] = 0x1E;
 
     trace_bcm2838_genet_phy_reset("done");
 
@@ -1053,6 +1168,8 @@ static void bcm2838_genet_reset(DeviceState *d)
                                       MAJOR_REV, BCM2838_GENET_REV_MAJOR);
     s->regs.sys.rev_ctrl = FIELD_DP32(s->regs.sys.rev_ctrl, GENET_SYS_REV_CTRL,
                                       MINOR_REV, BCM2838_GENET_REV_MINOR);
+    s->regs.rdma.status = GENET_DMA_ENABLE_MASK;
+    s->regs.tdma.status = GENET_DMA_ENABLE_MASK;
 
     trace_bcm2838_genet_reset("done");
 
@@ -1065,12 +1182,34 @@ static Property genet_properties[] = {
     DEFINE_PROP_END_OF_LIST(),
 };
 
+static const VMStateDescription vmstate_bcm2838_genet = {
+    .name = "bcm2838-genet",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs_u32, BCM2838GenetState,
+                             sizeof(BCM2838GenetRegs) / sizeof(uint32_t)),
+        VMSTATE_UINT16_ARRAY(phy_regs_u16, BCM2838GenetState,
+                             sizeof(BCM2838GenetPhyRegs) / sizeof(uint16_t)),
+        VMSTATE_UINT16_ARRAY(phy_shd_regs_u16, BCM2838GenetState,
+                             sizeof(BCM2838GenetPhyShdRegs)
+                             / sizeof(uint16_t)),
+        VMSTATE_UINT16_ARRAY(phy_aux_ctl_shd_regs.regs, BCM2838GenetState,
+                             BCM2838_GENET_PHY_AUX_CTL_REGS_SIZE),
+        VMSTATE_UINT16_2DARRAY(phy_exp_shd_regs.regs, BCM2838GenetState,
+                               BCM2838_GENET_PHY_EXP_SHD_BLOCKS_CNT,
+                               BCM2838_GENET_PHY_EXP_SHD_REGS_CNT),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void bcm2838_genet_class_init(ObjectClass *class, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(class);
 
     dc->realize = bcm2838_genet_realize;
     dc->reset = bcm2838_genet_reset;
+    dc->vmsd = &vmstate_bcm2838_genet;
     device_class_set_props(dc, genet_properties);
 }
 
@@ -1087,106 +1226,3 @@ static void bcm2838_genet_register(void)
 }
 
 type_init(bcm2838_genet_register)
-
-#if 0
-@@ -0,0 +1,99 @@
-+/*
-+ * BCM2838 Gigabit Ethernet emulation
-+ *
-+ * Copyright (C) 2022 Ovchinnikov Vitalii <vitalii.ovchinni...@auriga.com>
-+ *
-+ * SPDX-License-Identifier: GPL-2.0-or-later
-+ */
-+
-+#include "qemu/osdep.h"
-+#include "qemu/module.h"
-+#include "qemu/log.h"
-+#include "qemu/error-report.h"
-+#include "net/eth.h"
-+#include "qapi/error.h"
-+#include "hw/irq.h"
-+#include "net/checksum.h"
-+#include "sysemu/dma.h"
-+#include "hw/net/bcm2838_genet.h"
-+#include "trace.h"
-+
-+
-+static uint64_t bcm2838_genet_read(void *opaque, hwaddr offset, unsigned size)
-+{
-+    uint64_t value = ~0;
-+
-+    qemu_log_mask(
-+        LOG_GUEST_ERROR,
-+        "%s: out-of-range access, %u bytes @ offset 0x%04" PRIx64 "\n",
-+        __func__, size, offset);
-+
-+    trace_bcm2838_genet_read(size, offset, value);
-+    return value;
-+}
-+
-+static void bcm2838_genet_write(void *opaque, hwaddr offset, uint64_t value,
-+                                unsigned size) {
-+    qemu_log_mask(
-+        LOG_GUEST_ERROR,
-+        "%s: out-of-range access, %u bytes @ offset 0x%04" PRIx64 "\n",
-+        __func__, size, offset);
-+}
-+
-+static const MemoryRegionOps bcm2838_genet_ops = {
-+    .read = bcm2838_genet_read,
-+    .write = bcm2838_genet_write,
-+    .endianness = DEVICE_NATIVE_ENDIAN,
-+    .impl = {.max_access_size = 4},
-+    .valid = {.min_access_size = 4},
-+};
-+
-+
-+static void bcm2838_genet_realize(DeviceState *dev, Error **errp)
-+{
-+    BCM2838GenetState *s = BCM2838_GENET(dev);
-+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
-+
-+    /* Controller registers */
-+    memory_region_init_io(&s->regs_mr, OBJECT(s), &bcm2838_genet_ops, s,
-+                          "bcm2838_genet_regs", sizeof(s->regs));
-+    sysbus_init_mmio(sbd, &s->regs_mr);
-+}
-+
-+static void bcm2838_genet_phy_reset(BCM2838GenetState *s)
-+{
-+    trace_bcm2838_genet_phy_reset("done");
-+}
-+
-+static void bcm2838_genet_reset(DeviceState *d)
-+{
-+    BCM2838GenetState *s = BCM2838_GENET(d);
-+
-+    memset(&s->regs, 0x00, sizeof(s->regs));
-+
-+    trace_bcm2838_genet_reset("done");
-+
-+    bcm2838_genet_phy_reset(s);
-+}
-+
-+static void bcm2838_genet_class_init(ObjectClass *class, void *data)
-+{
-+    DeviceClass *dc = DEVICE_CLASS(class);
-+
-+    dc->realize = bcm2838_genet_realize;
-+    dc->reset = bcm2838_genet_reset;
-+}
-+
-+static const TypeInfo bcm2838_genet_info = {
-+    .name       = TYPE_BCM2838_GENET,
-+    .parent     = TYPE_SYS_BUS_DEVICE,
-+    .instance_size = sizeof(BCM2838GenetState),
-+    .class_init = bcm2838_genet_class_init,
-+};
-+
-+static void bcm2838_genet_register(void)
-+{
-+    type_register_static(&bcm2838_genet_info);
-+}
-+
-+type_init(bcm2838_genet_register)
-#endif

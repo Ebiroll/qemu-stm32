@@ -41,6 +41,7 @@ struct BCM2838PcieRootState {
     PCIESlot parent_obj;
 
     /*< public >*/
+    /* Controller registers above the 4KB config space; little-endian bytes */
     uint8_t regs[BCM2838_PCIE_REGS_SIZE - PCIE_CONFIG_SPACE_SIZE];
 };
 
@@ -67,9 +68,6 @@ struct BCM2838PcieHostState {
     MemoryRegion io_mmio_window;
 
     qemu_irq irq[BCM2838_PCIE_NUM_IRQS];
-    int irq_num[BCM2838_PCIE_NUM_IRQS];
 };
-
-int bcm2838_pcie_host_set_irq_num(BCM2838PcieHostState *s, int index, int spi);
 
 #endif /* BCM2838_PCIE_H */

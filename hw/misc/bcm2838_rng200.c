@@ -78,10 +78,6 @@ static bool is_rbg_enabled(BCM2838Rng200State *s)
     return FIELD_EX32(s->regs[R_RNG_CTRL], RNG_CTRL, RBG_ENABLE);
 }
 
-static void increment_bit_counter_by(BCM2838Rng200State *s, uint32_t inc_val) {
-    s->regs[R_RNG_TOTAL_BIT_COUNT] += inc_val;
-}
-
 static void bcm2838_rng200_update_irq(BCM2838Rng200State *s)
 {
     qemu_set_irq(s->irq,
@@ -104,41 +100,26 @@ static void bcm2838_rng200_update_fifo(void *opaque, const void *buf,
     Fifo8 *fifo = &s->fifo;
     size_t num = MIN(size, fifo8_num_free(fifo));
     uint32_t num_bits = num * 8;
-    uint32_t bit_threshold_left = 0;
     uint32_t bit_count = 0;
     uint32_t bit_count_thld = 0;
     uint32_t fifo_thld = 0;
 
-    increment_bit_counter_by(s, num_bits);
-
     bit_count = s->regs[R_RNG_TOTAL_BIT_COUNT];
     bit_count_thld = s->regs[R_RNG_TOTAL_BIT_COUNT_THRESHOLD];
 
-    bit_threshold_left = (bit_count < bit_count_thld)
-                       ? bit_count_thld - bit_count
-                       : 0;
+    if (bit_count + num_bits < bit_count_thld) {
+        s->regs[R_RNG_TOTAL_BIT_COUNT] += num_bits;
 
-    if (bit_threshold_left < num_bits) {
-        num_bits -= bit_threshold_left;
-    } else {
-        num_bits = 0;
-    }
+        fifo8_push_all(fifo, buf, num);
 
-    num = num_bits / 8;
-    if ((num == 0) && (num_bits > 0)) {
-        num = 1;
-    }
+        fifo_thld = FIELD_EX32(s->regs[R_RNG_FIFO_COUNT],
+                               RNG_FIFO_COUNT, THRESHOLD);
 
-    fifo8_push_all(fifo, buf, num);
-
-
-    fifo_thld = FIELD_EX32(s->regs[R_RNG_FIFO_COUNT],
-                            RNG_FIFO_COUNT, THRESHOLD);
-
-    if (fifo8_num_used(fifo) > fifo_thld) {
-        s->regs[R_RNG_INT_STATUS] = FIELD_DP32(s->regs[R_RNG_INT_STATUS],
-                                                RNG_INT_STATUS,
-                                                TOTAL_BITS_COUNT_IRQ, 1);
+        if (fifo8_num_used(fifo) > fifo_thld) {
+            s->regs[R_RNG_INT_STATUS] =
+                FIELD_DP32(s->regs[R_RNG_INT_STATUS], RNG_INT_STATUS,
+                           TOTAL_BITS_COUNT_IRQ, 1);
+        }
     }
 
     s->regs[R_RNG_FIFO_COUNT] = FIELD_DP32(s->regs[R_RNG_FIFO_COUNT],
@@ -322,7 +303,7 @@ static void bcm2838_rng200_write(void *opaque, hwaddr offset,
 static const MemoryRegionOps bcm2838_rng200_ops = {
     .read = bcm2838_rng200_read,
     .write = bcm2838_rng200_write,
-    .endianness = DEVICE_NATIVE_ENDIAN,
+    .endianness = DEVICE_LITTLE_ENDIAN,
     .impl = {
         .max_access_size = 4,
         .min_access_size = 4,

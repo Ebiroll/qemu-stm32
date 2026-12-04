@@ -43,7 +43,7 @@ static uint64_t bcm2838_thermal_read(void *opaque, hwaddr addr, unsigned size)
 
         break;
     default:
-        qemu_log_mask(LOG_GUEST_ERROR, "%s can't access addr: 0x%"PRIx64,
+        qemu_log_mask(LOG_GUEST_ERROR, "%s can't access addr: 0x%"HWADDR_PRIx,
                      TYPE_BCM2838_THERMAL, addr);
     }
     return val;
@@ -62,7 +62,7 @@ static const MemoryRegionOps bcm2838_thermal_ops = {
     .write = bcm2838_thermal_write,
     .impl.max_access_size = 4,
     .valid.min_access_size = 4,
-    .endianness = DEVICE_NATIVE_ENDIAN,
+    .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
 static void bcm2838_thermal_realize(DeviceState *dev, Error **errp)
